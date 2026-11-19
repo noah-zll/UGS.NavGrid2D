@@ -33,6 +33,12 @@ namespace UGS.NavGrid2D
         internal int MaxStitchSegments;
         internal float FinalReachSqr;
 
+        /// <summary>
+        /// 高优先级（玩家手动指令）：排在普通请求前面执行。
+        /// 大量 AI 单位同帧重算时，普通请求会把队列压满，玩家点一下要等好几帧。
+        /// </summary>
+        internal bool HighPriority;
+
         /// <summary>结果路径点（不含起点，含终点）。</summary>
         public List<NavPathPoint> Corners { get; } = new List<NavPathPoint>(64);
 
@@ -79,6 +85,9 @@ namespace UGS.NavGrid2D
     internal sealed class NavPathWorker
     {
         private readonly ConcurrentQueue<NavPathJob> _pending = new ConcurrentQueue<NavPathJob>();
+
+        /// <summary>高优先级队列：玩家指令先算，避免排在几十个 AI 重算后面。</summary>
+        private readonly ConcurrentQueue<NavPathJob> _urgent = new ConcurrentQueue<NavPathJob>();
         private readonly AutoResetEvent _signal = new AutoResetEvent(false);
         private readonly Thread[] _threads;
         private readonly ThreadLocal<WorkerState> _state;
@@ -109,7 +118,16 @@ namespace UGS.NavGrid2D
         public void Submit(NavPathJob job)
         {
             Interlocked.Increment(ref _inFlight);
-            _pending.Enqueue(job);
+
+            if (job.HighPriority)
+            {
+                _urgent.Enqueue(job);
+            }
+            else
+            {
+                _pending.Enqueue(job);
+            }
+
             _signal.Set();
         }
 
@@ -120,6 +138,12 @@ namespace UGS.NavGrid2D
             for (int i = 0; i < _threads.Length; i++)
             {
                 NavPathJob job;
+                while (_urgent.TryDequeue(out job))
+                {
+                    Interlocked.Decrement(ref _inFlight);
+                    job.Cancel();
+                }
+
                 while (_pending.TryDequeue(out job))
                 {
                     Interlocked.Decrement(ref _inFlight);
@@ -135,32 +159,32 @@ namespace UGS.NavGrid2D
             while (!_shutdown)
             {
                 NavPathJob job;
-                if (_pending.TryDequeue(out job))
+                if (!_urgent.TryDequeue(out job) && !_pending.TryDequeue(out job))
                 {
-                    if (job.IsCancelled)
-                    {
-                        // 取消的任务也要落一个终态，避免还在等它的代理永远等下去
-                        job.Complete(NavPathStatus.Invalid, 0, 0f, false, false);
-                    }
-                    else
-                    {
-                        try
-                        {
-                            Execute(job, state);
-                        }
-                        catch (System.Exception exception)
-                        {
-                            // 线程里抛异常会让 _inFlight 永远不归零（网格再也重建不了），这里兜住
-                            Debug.LogException(exception);
-                            job.Complete(NavPathStatus.Invalid, 0, 0f, false, false);
-                        }
-                    }
-
-                    Interlocked.Decrement(ref _inFlight);
+                    _signal.WaitOne(20);
                     continue;
                 }
 
-                _signal.WaitOne(20);
+                if (job.IsCancelled)
+                {
+                    // 取消的任务也要落一个终态，避免还在等它的代理永远等下去
+                    job.Complete(NavPathStatus.Invalid, 0, 0f, false, false);
+                }
+                else
+                {
+                    try
+                    {
+                        Execute(job, state);
+                    }
+                    catch (System.Exception exception)
+                    {
+                        // 线程里抛异常会让 _inFlight 永远不归零（网格再也重建不了），这里兜住
+                        Debug.LogException(exception);
+                        job.Complete(NavPathStatus.Invalid, 0, 0f, false, false);
+                    }
+                }
+
+                Interlocked.Decrement(ref _inFlight);
             }
         }
 

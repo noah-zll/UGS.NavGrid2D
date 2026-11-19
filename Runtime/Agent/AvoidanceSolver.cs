@@ -79,6 +79,15 @@ namespace UGS.NavGrid2D
                 for (int n = 0; n < Neighbors.Count; n++)
                 {
                     GridAgent other = Neighbors[n];
+
+                    // 同一阵型的成员不互相绕：前后排贴身并进时，
+                    // 前排队友永远在"前进方向 1 个单位"上，会被反复扣分判成被堵住，
+                    // 结果就是整队一停一顿。不重叠由 ResolveOverlap 保证。
+                    if (agent.GroupId >= 0 && other.GroupId == agent.GroupId)
+                    {
+                        continue;
+                    }
+
                     float minDistance = selfRadius + other.Radius;
                     if (minDistance <= 0.0001f)
                     {
@@ -165,6 +174,15 @@ namespace UGS.NavGrid2D
             for (int i = 0; i < Neighbors.Count; i++)
             {
                 GridAgent other = Neighbors[i];
+
+                // 同一阵型的成员之间不做硬性分离：阵位本身按间距排好，不会真叠在一起；
+                // 转向/换位瞬间靠得太近时如果互相推，推力会和"走向自己阵位"的寻路互相顶，
+                // 表现就是整队一边走一边抖。
+                if (agent.GroupId >= 0 && other.GroupId == agent.GroupId)
+                {
+                    continue;
+                }
+
                 float minDistance = agent.Radius + other.Radius;
                 if (minDistance <= 0.0001f)
                 {

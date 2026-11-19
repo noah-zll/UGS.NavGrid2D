@@ -249,7 +249,7 @@ namespace UGS.NavGrid2D
         public NavPathJob RequestPath(Vector2 start, int startLayer, Vector2 goal, int goalLayer, int areaMask,
             float radius, bool ignoreCrowd, int maxExpansions, float maxMilliseconds,
             bool relaxCrowdOnFail, bool greedyFallback, int greedyExpansions, float greedyMilliseconds,
-            float greedyWeight, int maxStitchSegments)
+            float greedyWeight, int maxStitchSegments, bool highPriority = false)
         {
             if (Grid == null)
             {
@@ -279,6 +279,7 @@ namespace UGS.NavGrid2D
                 GreedyWeight = greedyWeight,
                 MaxStitchSegments = maxStitchSegments,
                 FinalReachSqr = _settings.FinalReach * _settings.FinalReach,
+                HighPriority = highPriority,
             };
 
             Worker.Submit(job);

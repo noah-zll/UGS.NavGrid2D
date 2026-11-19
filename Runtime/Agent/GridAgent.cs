@@ -19,6 +19,9 @@ namespace UGS.NavGrid2D
 
         private readonly float _waypointReachSqr;
         private readonly float _finalReachSqr;
+
+        /// <summary>终点判定半径（未按帧步长放大过的基准值）。</summary>
+        private readonly float _finalReachRadius;
         private readonly float _repathInterval;
         private readonly float _repathJitter;
         private readonly float _targetToleranceSqr;
@@ -57,6 +60,13 @@ namespace UGS.NavGrid2D
 
         /// <summary>推不动之后先停这么久再重试：比一直在原地挤、一直抖要自然。</summary>
         private const float StallHold = 0.25f;
+
+        /// <summary>
+        /// 跟随移动目标时"距离 → 速度"的比例系数（1/秒）。
+        /// 稳态跟随距离 ≈ 目标速度 / 系数：目标以 2 单位/秒前进时约 0.33，
+        /// 也就是稳定贴在目标后面一点点，不再每帧冲过目标再掉头。
+        /// </summary>
+        private const float FollowGain = 6f;
 
         private Vector2 _progressPosition;
         private float _stallTimer;
@@ -100,6 +110,61 @@ namespace UGS.NavGrid2D
         public bool IgnoreCrowd;
 
         /// <summary>
+        /// 跟随移动目标（阵型阵位、跟随目标）：终点每帧都在动，不能按"到达终点就刹车停下"处理。
+        /// 开启后平时一律直线追目标，只有连续卡住才真正寻路绕行——
+        /// 周期性重算 A* 会让路线来回换，看起来就是一抖一抖。
+        /// </summary>
+        public bool FollowTarget
+        {
+            get => _followTarget;
+            set
+            {
+                if (_followTarget == value)
+                {
+                    return;
+                }
+
+                _followTarget = value;
+                _followDetourActive = false;
+                _followBlockedTime = 0f;
+                _followProgressPos = Position;
+            }
+        }
+
+        private bool _followTarget;
+
+        /// <summary>跟随模式：是否正在使用"卡住才绕行"算出来的路径。</summary>
+        private bool _followDetourActive;
+
+        /// <summary>跟随模式：绕行路径的有效期（到期回到直驱，避免一直绕远）。</summary>
+        private float _followDetourUntil;
+
+        /// <summary>跟随模式：连续"没有进展"的时间。</summary>
+        private float _followBlockedTime;
+
+        /// <summary>跟随模式：上一次判定"有进展"时的位置。</summary>
+        private Vector2 _followProgressPos;
+
+        /// <summary>跟随模式：连续这么久没有进展，才真正寻路绕行（秒）。</summary>
+        private const float FollowBlockedThreshold = 0.5f;
+
+        /// <summary>跟随模式：绕行路径沿用时长（秒）。</summary>
+        private const float FollowDetourDuration = 2f;
+
+        /// <summary>跟随模式：移动超过这个距离（世界单位）就算"有进展"。</summary>
+        private const float FollowProgressDistance = 0.5f;
+
+        /// <summary>跟随模式：目标比这个距离（平方）更近时说明是正常跟随，不算卡住。</summary>
+        private const float FollowBlockedMinDistanceSqr = 0.36f;
+
+        /// <summary>
+        /// 编队分组（-1 = 无）。局部避障把同组单位当透明：
+        /// 阵型前后排贴身并进时，否则会被自己人反复判成"被堵住"而一顿一顿。
+        /// 硬性分离不受影响，仍然保证不重叠。
+        /// </summary>
+        public int GroupId = -1;
+
+        /// <summary>
         /// 单次寻路的展开上限覆盖（0 = 用全局设置）。玩家手动指令可以给更大的预算。
         /// </summary>
         public int MaxPathExpansions;
@@ -108,6 +173,36 @@ namespace UGS.NavGrid2D
         /// 单次寻路的耗时上限覆盖（毫秒，0 = 用全局设置）。长绕行靠它兜底。
         /// </summary>
         public float MaxPathMilliseconds;
+
+        /// <summary>
+        /// 后台寻路走高优先级队列（玩家手动指令）。
+        /// 大量 AI 单位同帧重算时，普通请求会把工作线程排满，玩家点一下要等好几帧才有反应。
+        /// </summary>
+        public bool HighPriorityPath;
+
+        /// <summary>
+        /// 目标重发死区覆盖（小于 0 用全局设置）。全局值 2 单位意味着"目标挪了 2 单位以内都不重算"，
+        /// 跟着一直在动的目标（阵型阵位、跟随目标）走时会走到旧点就停，表现成一走一停。
+        /// </summary>
+        public float RequestTolerance = -1f;
+
+        /// <summary>
+        /// 重算间隔覆盖（小于等于 0 用全局设置）。追移动目标时需要比全局的 2 秒短得多。
+        /// </summary>
+        public float RepathInterval = -1f;
+
+        /// <summary>实际生效的目标重发死区（平方）。</summary>
+        private float TargetToleranceSqr =>
+            RequestTolerance >= 0f ? RequestTolerance * RequestTolerance : _targetToleranceSqr;
+
+        /// <summary>实际生效的重算间隔。</summary>
+        private float RepathIntervalValue => RepathInterval > 0f ? RepathInterval : _repathInterval;
+
+        /// <summary>
+        /// 实际生效的重算抖动。跟随移动目标时按比例缩小：
+        /// 原来 0~0.9 秒的抖动是按全局 2 秒间隔设计的，会直接盖过 0.4 秒的跟随间隔。
+        /// </summary>
+        private float RepathJitterValue => FollowTarget ? _repathJitter * 0.25f : _repathJitter;
 
         /// <summary>最近一次寻路实际展开的节点数（诊断用）。</summary>
         public int LastPathExpansions { get; private set; }
@@ -129,6 +224,7 @@ namespace UGS.NavGrid2D
             NavGridSettings settings = system != null ? system.Settings : new NavGridSettings();
             _waypointReachSqr = settings.WaypointReach * settings.WaypointReach;
             _finalReachSqr = settings.FinalReach * settings.FinalReach;
+            _finalReachRadius = settings.FinalReach;
             _repathInterval = settings.RepathInterval;
             _repathJitter = (id % 10) * 0.1f;
             _targetToleranceSqr = settings.TargetTolerance * settings.TargetTolerance;
@@ -226,6 +322,58 @@ namespace UGS.NavGrid2D
             return Layer;
         }
 
+        /// <summary>
+        /// 跟随移动目标的请求处理。
+        /// 目标每帧都在动，按固定间隔重算 A* 会让路线周期性来回换（表现就是一抖一抖），
+        /// 所以平时直接按直线追目标；只有连续卡住才真正算一条绕行路径，绕完再回到直驱。
+        /// 返回 false 表示这条请求需要走真正的寻路（绕行）。
+        /// </summary>
+        private bool TryResolveFollowRequest(Vector2 target, out NavPathStatus status)
+        {
+            // 目标没动、人已经站在上面：待着（不寻路）
+            if ((target - _requestTarget).sqrMagnitude <= 0.0001f &&
+                (target - Position).sqrMagnitude <= _finalReachSqr)
+            {
+                if (HasPath)
+                {
+                    ResetPath();
+                }
+
+                _lastStatus = NavPathStatus.Complete;
+                status = _lastStatus;
+                return true;
+            }
+
+            _requestTarget = target;
+
+            // 绕行路径还在有效期：沿用它
+            if (_followDetourActive)
+            {
+                if (HasPath && Time.time < _followDetourUntil)
+                {
+                    status = _hasCompletePath ? NavPathStatus.Complete : NavPathStatus.Partial;
+                    return true;
+                }
+
+                _followDetourActive = false;
+            }
+
+            // 一直有进展：直驱（末点每帧追最新目标，见 Tick）
+            if (_followBlockedTime < FollowBlockedThreshold)
+            {
+                SetPathDirect(target);
+                status = NavPathStatus.Complete;
+                return true;
+            }
+
+            // 真推不动了：交给真正的寻路绕行，绕行路径保留一小段时间
+            _followDetourActive = true;
+            _followDetourUntil = Time.time + FollowDetourDuration;
+            _followBlockedTime = 0f;
+            status = NavPathStatus.Invalid;
+            return false;
+        }
+
         /// <summary>指定目标层（爬梯上墙等）；起点层始终是 <see cref="Layer"/>。</summary>
         public NavPathStatus SetDestinationWithStatus(Vector2 target, int targetLayer)
         {
@@ -237,12 +385,20 @@ namespace UGS.NavGrid2D
             // 后台结果到了就先落地：上层是按"设置目标"的频率调用的，路径晚一帧回来不影响
             ApplyFinishedPathJob();
 
+            // 跟随移动目标：平时直驱，只有卡住才寻路绕行（见 TryResolveFollowRequest）。
+            // 这条分支把"周期性重算 A*"整个拿掉了——那正是阵型行军一抖一抖的来源：
+            // 每隔几百毫秒换一条路线，路径拐点、终点、Partial 状态都在变，人也就跟着顿。
+            if (FollowTarget && TryResolveFollowRequest(target, out NavPathStatus followStatus))
+            {
+                return followStatus;
+            }
+
             // 已有路径且目标没怎么动时，不再重算：
             // 否则频繁重算会让"绕行/直穿"来回翻转，走到一半就拐回去挤。
             // Partial 路径同样复用（否则每帧重算，路径显示会不停跳动）；到达 Partial 终点后
             // Tick 会 ResetPath，下次调用重新算下一段。
-            if (HasPath && Time.time < _nextRepathTime &&
-                (target - _requestTarget).sqrMagnitude <= _targetToleranceSqr)
+            if (!FollowTarget && HasPath && Time.time < _nextRepathTime &&
+                (target - _requestTarget).sqrMagnitude <= TargetToleranceSqr)
             {
                 return _hasCompletePath ? NavPathStatus.Complete : NavPathStatus.Partial;
             }
@@ -250,8 +406,8 @@ namespace UGS.NavGrid2D
             // 没有路径（已走到断点或被清空）且目标没变：在重算间隔内直接返回上次结果。
             // 目标不可达时上层每 0.3 秒重发一次请求，不挡的话会不停跑长搜索，表现为持续掉帧。
             // 但如果这期间单位自己挪动了（被人群挤开、蹭着散开），情况已经变了，得重算。
-            if (!HasPath && Time.time < _nextRepathTime &&
-                (target - _requestTarget).sqrMagnitude <= _targetToleranceSqr &&
+            if (!FollowTarget && !HasPath && Time.time < _nextRepathTime &&
+                (target - _requestTarget).sqrMagnitude <= TargetToleranceSqr &&
                 (Position - _pathOrigin).sqrMagnitude <= 0.25f)
             {
                 return _lastStatus;
@@ -289,7 +445,7 @@ namespace UGS.NavGrid2D
             }
 
             _requestTarget = target;
-            _nextRepathTime = Time.time + _repathInterval + _repathJitter;
+            _nextRepathTime = Time.time + RepathIntervalValue + RepathJitterValue;
             _pathOrigin = Position;
 
             NavPathStatus status = _system.CalculatePath(Position, Layer, target, targetLayer, AreaMask, Radius,
@@ -391,13 +547,15 @@ namespace UGS.NavGrid2D
         /// </summary>
         private NavPathStatus SubmitAsyncPath(Vector2 target, int targetLayer)
         {
-            // 上一次的请求还在算：等它回来，别推翻（推翻等于白算一次）
-            if (_asyncJob != null && !_asyncJob.IsDone)
+            // 同一个目标还在算：等它回来，别重复提交（推翻等于白算一次）
+            if (_asyncJob != null && !_asyncJob.IsDone &&
+                (target - _asyncTarget).sqrMagnitude <= TargetToleranceSqr)
             {
                 return _lastStatus;
             }
 
-            if (_system.PendingPathJobs >= _system.Settings.MaxConcurrentPathJobs)
+            // 队列满时普通请求挂起到下一帧；玩家指令不能等，直接排进高优先级队列
+            if (!HighPriorityPath && _system.PendingPathJobs >= _system.Settings.MaxConcurrentPathJobs)
             {
                 // 和主线程版"预算用尽"一致：挂起到下一帧，不要让上层误判成不可达
                 _hasPendingDestination = true;
@@ -409,7 +567,8 @@ namespace UGS.NavGrid2D
             _asyncJob?.Cancel();
             _asyncJob = _system.RequestPath(Position, Layer, target, targetLayer, AreaMask, Radius, IgnoreCrowd,
                 MaxPathExpansions, MaxPathMilliseconds, true, true,
-                FallbackPathExpansions, FallbackPathMilliseconds, FallbackHeuristicWeight, MaxStitchSegments);
+                FallbackPathExpansions, FallbackPathMilliseconds, FallbackHeuristicWeight, MaxStitchSegments,
+                HighPriorityPath);
 
             if (_asyncJob == null)
             {
@@ -418,7 +577,7 @@ namespace UGS.NavGrid2D
 
             _asyncTarget = target;
             _requestTarget = target;
-            _nextRepathTime = Time.time + _repathInterval + _repathJitter;
+            _nextRepathTime = Time.time + RepathIntervalValue + RepathJitterValue;
             _pathOrigin = Position;
 
             // 结果还没回来：先按"已接受"回给上层（返回 Invalid 会让上层当作走不过去而停住）
@@ -534,6 +693,11 @@ namespace UGS.NavGrid2D
             _progressPosition = Position;
             Velocity = Vector2.zero;
             PathEndPosition = Position;
+
+            // 跟随模式的卡住判定一起复位：否则站住一段时间后重新出发会立刻误判成"卡住"
+            _followBlockedTime = 0f;
+            _followProgressPos = Position;
+            _followDetourActive = false;
         }
 
         /// <summary>外部直接改写速度（冲锋刹车、转向等旧逻辑沿用）。</summary>
@@ -612,10 +776,28 @@ namespace UGS.NavGrid2D
                 return;
             }
 
+            // 跟随移动目标：末点每帧换成最新目标。否则走到旧点就判"到达"并复位路径，
+            // 接着等下一次重算，表现就是走两步停一下。
+            // Partial 路径也替换：Partial 的终点是"算不出完整路径时最近的可达点"，它不会跟着目标走，
+            // 成员走到那里就停住等下一次重算（表现就是"隔一会儿停一下"）。
+            // 顶墙的风险由 CanStand 兜住，真正到不了的地方会在下一次重算里改道。
+            if (FollowTarget && _corners.Count > 0)
+            {
+                _corners[_corners.Count - 1] = new NavPathPoint(_requestTarget, _corners[_corners.Count - 1].Layer);
+            }
+
             Vector2 position = Position;
             Vector2 final = _corners[_corners.Count - 1].Position;
 
-            if (_cornerIndex >= _corners.Count - 1 && (final - position).sqrMagnitude <= _finalReachSqr)
+            // 本帧最多能走多远。高倍速下 dt 很大，一步就可能跨过终点判定圈，
+            // 于是反复"冲过终点 → 掉头 → 再冲过"，表现成绕着目标点打转。
+            float maxStep = Mathf.Max(Mathf.Max(0f, Speed), Velocity.magnitude) * dt;
+            float reach = Mathf.Max(_finalReachRadius, maxStep * 1.5f);
+
+            // 跟随移动目标时终点一直往前跑，不存在"到达终点"；正好站上去也不复位，
+            // 下一帧目标继续前进就接着走（复位会把速度清零，表现成顿一下）
+            if (!FollowTarget && _cornerIndex >= _corners.Count - 1 &&
+                (final - position).sqrMagnitude <= reach * reach)
             {
                 ResetPath();
                 return;
@@ -652,7 +834,17 @@ namespace UGS.NavGrid2D
 
             // 挤不动就原地抖：位置几乎不前进却一直在推。检测到停滞先停一小会儿再试，
             // 比持续抖动自然；停住期间照常做分离，不会被别人推穿。
-            UpdateStall(position, dt);
+            // 跟随移动目标时不启用：阵位一直在动，这里停 0.25 秒再重试，看起来就是走两步顿一下。
+            if (FollowTarget)
+            {
+                _blockedHold = 0f;
+                _stallTimer = 0f;
+            }
+            else
+            {
+                UpdateStall(position, dt);
+            }
+
             if (_blockedHold > 0f)
             {
                 Velocity = Vector2.zero;
@@ -678,10 +870,22 @@ namespace UGS.NavGrid2D
             Vector2 desiredDir = toSteer / distance;
             float speed = Mathf.Max(0f, Speed);
 
-            // 接近终点时线性自动刹车
-            if (_cornerIndex >= _corners.Count - 1 && distance < 1f)
+            // 接近终点时线性刹车。刹车距离要随速度放大：固定 1 单位的话，
+            // 高倍速下速度更快、转弯半径更大，来不及收住就会绕着终点转圈。
+            if (!FollowTarget && _cornerIndex >= _corners.Count - 1)
             {
-                speed = Mathf.Min(speed, Mathf.Max(0.15f, speed * distance));
+                float brakeDistance = Mathf.Max(1f, speed * 0.5f);
+                if (distance < brakeDistance)
+                {
+                    speed = Mathf.Min(speed, Mathf.Max(0.15f, speed * distance / brakeDistance));
+                }
+            }
+            else if (FollowTarget && _cornerIndex >= _corners.Count - 1)
+            {
+                // 跟随移动目标：速度按"与目标的距离"成比例，而不是冲过去再掉头。
+                // 成员速度略高于阵型速度，用固定速度直冲会每帧冲过目标再往回走，
+                // 表现就是原地高频抖；按距离减速时会稳定在一个固定的跟随距离上。
+                speed = Mathf.Min(speed, distance * FollowGain);
             }
 
             Vector2 desiredVelocity = desiredDir * speed;
@@ -719,15 +923,52 @@ namespace UGS.NavGrid2D
                 }
             }
 
+            // 这一帧的步长够得着终点就直接落上去：避免冲过头再掉头，来回横跳
+            bool snappedToFinal = false;
+            if (_cornerIndex >= _corners.Count - 1 &&
+                (final - nextPosition).sqrMagnitude <= maxStep * maxStep &&
+                CanStand(final))
+            {
+                nextPosition = final;
+                snappedToFinal = true;
+            }
+
             if (_transform != null)
             {
                 _transform.position = new Vector3(nextPosition.x, nextPosition.y, _transform.position.z);
+            }
+
+            if (snappedToFinal)
+            {
+                ResetPath();
+                return;
             }
 
             // 已经贴到别人身上的部分用位置修正推开
             if (AvoidanceEnabled)
             {
                 AvoidanceSolver.ResolveOverlap(_system, this, dt);
+            }
+
+            // 跟随模式：追踪"有没有进展"。连续卡住超过阈值，上层才会真正寻路绕行。
+            // 目标就贴在身上（正常跟随的稳态）时不算卡住，否则会被误判成走不动
+            if (FollowTarget)
+            {
+                if ((_requestTarget - nextPosition).sqrMagnitude <= FollowBlockedMinDistanceSqr)
+                {
+                    _followBlockedTime = 0f;
+                    _followProgressPos = nextPosition;
+                }
+                else if ((nextPosition - _followProgressPos).sqrMagnitude >
+                         FollowProgressDistance * FollowProgressDistance)
+                {
+                    _followProgressPos = nextPosition;
+                    _followBlockedTime = 0f;
+                }
+                else if (!_followDetourActive)
+                {
+                    _followBlockedTime += dt;
+                }
             }
 
             if (Velocity.sqrMagnitude < 0.0025f)
