@@ -47,6 +47,12 @@ namespace UGS.NavGrid2D
         private int _builtVersion = -1;
         private int _builtDensityFrame = -100;
 
+        /// <summary>小地图面板左上角（可拖拽）。</summary>
+        private Vector2 _panelPosition;
+        private bool _panelPositionInitialized;
+        private bool _dragging;
+        private Vector2 _dragOffset;
+
         private readonly List<GridAgent> _agents = new List<GridAgent>(512);
 
         private static NavGridDebugView _instance;
@@ -67,6 +73,18 @@ namespace UGS.NavGrid2D
             }
 
             return _instance;
+        }
+
+        /// <summary>销毁调试视图（运行期关闭可视化时用）。</summary>
+        public static void DestroyInstance()
+        {
+            if (_instance == null)
+            {
+                return;
+            }
+
+            Object.Destroy(_instance.gameObject);
+            _instance = null;
         }
 
         private void OnDestroy()
@@ -229,6 +247,7 @@ namespace UGS.NavGrid2D
         private void DrawMiniMap(NavGrid grid)
         {
             EnsureTexture();
+            UpdatePanelDrag();
 
             bool densityRefresh = showDensity && Time.frameCount - _builtDensityFrame >= DensityRefreshFrames;
             if (_builtVersion != grid.Version || densityRefresh)
@@ -238,11 +257,65 @@ namespace UGS.NavGrid2D
                 _builtDensityFrame = Time.frameCount;
             }
 
-            float x = Screen.width - textureSize - 16f;
-            GUI.Box(new Rect(x - 8f, 8f, textureSize + 16f, textureSize + 40f), GUIContent.none);
-            GUI.Label(new Rect(x, 12f, textureSize, 20f),
+            float x = _panelPosition.x + 8f;
+            float y = _panelPosition.y;
+
+            GUI.Box(new Rect(_panelPosition.x, _panelPosition.y, textureSize + 16f, textureSize + 40f), GUIContent.none);
+            GUI.Label(new Rect(x, y + 4f, textureSize, 20f),
                 $"NavGrid v{grid.Version}  regions={grid.RegionCount}  agents={system.AgentCount}");
-            GUI.DrawTexture(new Rect(x, 32f, textureSize, textureSize), _texture);
+            GUI.DrawTexture(new Rect(x, y + 24f, textureSize, textureSize), _texture);
+        }
+
+        /// <summary>
+        /// 面板拖拽：按住面板任意位置拖动即可移动，位置夹在屏幕内，避免拖出去找不回来。
+        /// </summary>
+        private void UpdatePanelDrag()
+        {
+            float width = textureSize + 16f;
+            float height = textureSize + 40f;
+
+            if (!_panelPositionInitialized)
+            {
+                _panelPositionInitialized = true;
+                _panelPosition = new Vector2(Screen.width - width - 8f, 8f);
+            }
+
+            Rect panel = new Rect(_panelPosition.x, _panelPosition.y, width, height);
+            Event current = Event.current;
+
+            switch (current.type)
+            {
+                case EventType.MouseDown:
+                    if (current.button == 0 && panel.Contains(current.mousePosition))
+                    {
+                        _dragging = true;
+                        _dragOffset = current.mousePosition - _panelPosition;
+                        current.Use();
+                    }
+
+                    break;
+
+                case EventType.MouseDrag:
+                    if (_dragging)
+                    {
+                        Vector2 next = current.mousePosition - _dragOffset;
+                        next.x = Mathf.Clamp(next.x, 0f, Mathf.Max(0f, Screen.width - width));
+                        next.y = Mathf.Clamp(next.y, 0f, Mathf.Max(0f, Screen.height - height));
+                        _panelPosition = next;
+                        current.Use();
+                    }
+
+                    break;
+
+                case EventType.MouseUp:
+                    if (_dragging)
+                    {
+                        _dragging = false;
+                        current.Use();
+                    }
+
+                    break;
+            }
         }
 
         private void EnsureTexture()
