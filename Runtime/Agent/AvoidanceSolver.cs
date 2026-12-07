@@ -4,36 +4,67 @@ using UnityEngine;
 namespace UGS.NavGrid2D
 {
     /// <summary>
-    /// 局部避障：16 候选方向采样 + 线段最近距离惩罚 + 优先级让行 + 硬性分离。
+    /// 局部避障：ORCA（互惠速度障碍）+ 硬性分离。
     /// </summary>
     /// <remarks>
-    /// 分工：<see cref="Solve"/> 只负责"绕"，<see cref="ResolveOverlap"/> 负责"不叠"。
-    /// 不能靠 Solve 硬性淘汰方向来防穿透 —— 低速时前视距离太短，会把所有方向都判死，
-    /// 结果就是互相顶住（挤），所以防穿透统一交给分离 + 速度投影。
+    /// 原来的做法是"16 个候选方向逐个打分取最优"。拥挤时左右两个对称方向的得分几乎相等，
+    /// 邻居稍微动一下排序就翻转，于是逐帧在 ±22.5° 之间翻边——表现就是原地抖、来回换向；
+    /// 而且最优解还会让"速度倍率"逐帧变化（一帧走一帧停）。
+    ///
+    /// ORCA 把问题放到速度空间里求：每个邻居给出一条半平面约束，要求"在 timeHorizon 内不撞上它"，
+    /// 然后取离期望速度最近、又满足全部约束的速度。约束是连续的，不存在候选翻转；
+    /// 双方各让一半（互惠），所以也不会顶牛。
+    /// 静态墙不在 ORCA 里，由 <see cref="SlideAlongObstacle"/> 退化成沿墙单轴滑动。
     /// </remarks>
     public static class AvoidanceSolver
     {
-        private const int DirectionCount = 16;
+        /// <summary>预判时长（秒）：这段时间内不会撞上邻居。</summary>
+        private const float TimeHorizon = 1.6f;
 
-        /// <summary>预测时长（秒）：用来预测邻居的移动。</summary>
-        private const float PredictionTime = 0.5f;
-
-        /// <summary>方向采样的最小前视距离（世界单位）：低速时也能提前绕开。</summary>
-        private const float MinLookAhead = 1.2f;
+        /// <summary>数值精度。</summary>
+        private const float Epsilon = 0.00001f;
 
         /// <summary>邻居查询余量（世界单位）。</summary>
         private const float NeighborMargin = 2.5f;
 
         /// <summary>
-        /// 方向粘性：给"和当前速度同向"的候选加分。
-        /// 拥挤时左右两个对称方向的得分几乎一样，没有这一项就会逐帧翻边，看起来是来回抖。
-        /// 权重明显小于 <c>Dot(dir, desiredDir)</c>，所以真需要转向时照样转得过去。
+        /// 近似正面相遇的判定正弦值（sin）：相对位置与相对速度夹角小于该值时算平局，
+        /// 左右两条切线腿几乎等价，固定选一边以免逐帧翻边。
         /// </summary>
-        private const float DirectionStickiness = 0.5f;
+        private const float TieBreakSine = 0.08f;
+
+        /// <summary>
+        /// 硬性分离的最大移动速度（世界单位/秒）。
+        /// 不能按"一帧固定一小段"（+0.02）来限幅：帧率越高挪得越频繁，站立单位每秒会被挪一两个单位，
+        /// 校正方向稍有变化就是高频抖动。按速度分摊到多帧，表现是慢慢挤开。
+        /// </summary>
+        private const float SeparationSpeed = 1.2f;
+
+        /// <summary>分离的收敛速率（1/秒）：每帧只纠正重叠量的一部分，轻微贴合不会一下就全速弹开。</summary>
+        private const float SeparationRate = 8f;
+
+        /// <summary>约束无解时（密集堆叠）沿期望方向保留的速度比例。</summary>
+        private const float InfeasibleSpeedFactor = 0.5f;
+
+        /// <summary>
+        /// 和邻居的重叠达到这个比例（重叠量 / 半径和）就算"深叠"。
+        /// </summary>
+        private const float DeepOverlapRatio = 0.35f;
+
+        /// <summary>深叠时保留的期望速度比例：只留一点推力，主要靠硬性分离把人压开。</summary>
+        private const float InPileSpeedFactor = 0.15f;
+
+        /// <summary>速度空间的约束线：可行域在方向左侧，即 det(Direction, x - Point) >= 0。</summary>
+        private struct Line
+        {
+            public Vector2 Point;
+            public Vector2 Direction;
+        }
 
         private static readonly List<GridAgent> Neighbors = new List<GridAgent>(32);
+        private static readonly Line[] OrcaLines = new Line[256];
 
-        /// <summary>在给定期望速度的基础上选一个会绕开邻居的方向。</summary>
+        /// <summary>在给定期望速度的基础上，解一个不会撞上邻居的速度。</summary>
         public static Vector2 Solve(NavGridSystem system, GridAgent agent, Vector2 desiredVelocity)
         {
             float speed = desiredVelocity.magnitude;
@@ -42,117 +73,353 @@ namespace UGS.NavGrid2D
                 return desiredVelocity;
             }
 
-            system.QueryNeighbors(agent, agent.Radius + NeighborMargin, Neighbors);
+            // 预判范围内的邻居都要查：距离上限按时域和速度放大
+            float queryRadius = Mathf.Max(agent.Radius + NeighborMargin, agent.Radius + speed * TimeHorizon);
+            system.QueryNeighbors(agent, queryRadius, Neighbors);
             if (Neighbors.Count == 0)
             {
                 return desiredVelocity;
             }
 
-            NavGridSettings settings = system.Settings;
-            Vector2 position = agent.Position;
-            Vector2 desiredDir = desiredVelocity / speed;
-            float lookAhead = Mathf.Max(speed * PredictionTime, MinLookAhead);
-            float selfRadius = agent.Radius;
-
-            // 当前实际朝向：用来给候选方向加"别突然换边"的粘性分
-            Vector2 currentDir = agent.Velocity.sqrMagnitude > 0.0001f
-                ? agent.Velocity.normalized
-                : desiredDir;
-
-            float bestScore = float.MinValue;
-            Vector2 bestDir = desiredDir;
-            bool found = false;
-
-            for (int i = 0; i < DirectionCount; i++)
+            // 深叠时先让位：和邻居已经重叠得比较厉害时，朝目标硬顶没有意义——
+            // 前进的这点位移会被硬性分离原样推回来，每帧一进一退就是原地抖。
+            // 降到很低的速度，让分离先把人压开；压开之后自然恢复。
+            if (HasDeepOverlap(agent))
             {
-                Vector2 dir = Rotate(desiredDir, i * (360f / DirectionCount));
-                Vector2 predicted = position + dir * lookAhead;
-
-                // 静态障碍（墙/建筑）直接淘汰该方向
-                if (!system.IsPassable(predicted, agent.AreaMask, agent.Radius))
-                {
-                    continue;
-                }
-
-                float score = Vector2.Dot(dir, desiredDir) + DirectionStickiness * Vector2.Dot(dir, currentDir);
-
-                for (int n = 0; n < Neighbors.Count; n++)
-                {
-                    GridAgent other = Neighbors[n];
-
-                    // 同一阵型的成员不互相绕：前后排贴身并进时，
-                    // 前排队友永远在"前进方向 1 个单位"上，会被反复扣分判成被堵住，
-                    // 结果就是整队一停一顿。不重叠由 ResolveOverlap 保证。
-                    if (agent.GroupId >= 0 && other.GroupId == agent.GroupId)
-                    {
-                        continue;
-                    }
-
-                    float minDistance = selfRadius + other.Radius;
-                    if (minDistance <= 0.0001f)
-                    {
-                        continue;
-                    }
-
-                    Vector2 otherPredicted = other.Position + other.Velocity * PredictionTime;
-
-                    // 用整条前视线段到邻居的最近距离，而不是只看端点
-                    float distance = DistancePointToSegment(otherPredicted, position, predicted);
-
-                    if (distance < minDistance)
-                    {
-                        score -= 1.2f * (1f - distance / minDistance);
-                    }
-                    else if (distance < minDistance * 1.6f)
-                    {
-                        score -= 0.25f * (1f - distance / (minDistance * 1.6f));
-                    }
-
-                    // 优先级数值越小优先级越高：给高优先级让路
-                    if (other.AvoidancePriority < agent.AvoidancePriority)
-                    {
-                        Vector2 toOther = other.Position - position;
-                        if (toOther.sqrMagnitude > 0.0001f && Vector2.Dot(dir, toOther.normalized) > 0.3f)
-                        {
-                            score -= 0.3f;
-                        }
-                    }
-                }
-
-                if (!found || score > bestScore)
-                {
-                    found = true;
-                    bestScore = score;
-                    bestDir = dir;
-                }
+                return SlideAlongObstacle(system, agent, desiredVelocity * InPileSpeedFactor);
             }
 
-            if (!found)
+            int lineCount = BuildLines(agent);
+            if (lineCount == 0)
             {
                 return desiredVelocity;
             }
 
-            // 最优方向也偏得厉害：被附近的单位堵住了。
-            // 这里既不能全体停下（互相等着 = 死锁，谁都不动），
-            // 也不能全体都蹭（16 方向里选出来的最优方向会左右翻转，表现为来回挤）。
-            // 改成按「避障优先级 → Id」让行：同一堆里只有 Id 最小的那个往前推，其余原地等。
-            // 它走开之后下一个自然解除封锁，所以不会死锁，也不会来回换方向。
-            if (bestScore < settings.StopScoreThreshold)
-            {
-                if (HasHigherPriorityBlocker(agent, desiredDir, position))
-                {
-                    return Vector2.zero;
-                }
+            int failedLine = LinearProgram2(OrcaLines, lineCount, speed, desiredVelocity, false,
+                out Vector2 velocity);
 
-                return desiredDir * (speed * 0.35f);
+            if (failedLine < lineCount)
+            {
+                // 约束互相矛盾（堆成一团时很常见）：不再求"最大违约量最小"的解——
+                // 那一组约束本身在几个方向之间互相拉扯，最优解会随"最差的那条约束"逐帧换边，
+                // 解出来的方向绕着圈转，表现就是原地打转、来回换向。
+                // 直接沿期望方向降速前进，重叠交给硬性分离，方向是确定的。
+                velocity = desiredVelocity * InfeasibleSpeedFactor;
             }
 
-            // 就算一直在赔分也保留一点速度，避免原地僵死
-            return bestDir * (speed * Mathf.Clamp(bestScore, 0.3f, 1f));
+            return SlideAlongObstacle(system, agent, velocity);
+        }
+
+        /// <summary>是否和某个邻居叠得比较深（重叠量超过半径和的 <see cref="DeepOverlapRatio"/>）。</summary>
+        private static bool HasDeepOverlap(GridAgent agent)
+        {
+            Vector2 position = agent.Position;
+
+            for (int i = 0; i < Neighbors.Count; i++)
+            {
+                GridAgent other = Neighbors[i];
+
+                if (agent.GroupId >= 0 && other.GroupId == agent.GroupId)
+                {
+                    continue;
+                }
+
+                float combinedRadius = agent.Radius + other.Radius;
+                if (combinedRadius <= 0.0001f)
+                {
+                    continue;
+                }
+
+                float distance = (other.Position - position).magnitude;
+                if (combinedRadius - distance >= combinedRadius * DeepOverlapRatio)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>按 RVO2 的方式，为每个邻居构造一条 ORCA 半平面。</summary>
+        private static int BuildLines(GridAgent agent)
+        {
+            int lineCount = 0;
+
+            Vector2 position = agent.Position;
+            Vector2 velocity = agent.Velocity;
+            float invTimeHorizon = 1f / TimeHorizon;
+
+            for (int i = 0; i < Neighbors.Count && lineCount < OrcaLines.Length; i++)
+            {
+                GridAgent other = Neighbors[i];
+
+                // 同一阵型的成员不互相绕：前后排贴身并进时，
+                // 前排队友永远在"前进方向 1 个单位"上，会被判成被堵，整队一停一顿。
+                if (agent.GroupId >= 0 && other.GroupId == agent.GroupId)
+                {
+                    continue;
+                }
+
+                float combinedRadius = agent.Radius + other.Radius;
+                if (combinedRadius <= 0.0001f)
+                {
+                    continue;
+                }
+
+                Vector2 relativePosition = other.Position - position;
+                Vector2 relativeVelocity = velocity - other.Velocity;
+                float distSqr = relativePosition.sqrMagnitude;
+                float combinedRadiusSqr = combinedRadius * combinedRadius;
+
+                Line line;
+                Vector2 u;
+
+                if (distSqr > combinedRadiusSqr)
+                {
+                    Vector2 w = relativeVelocity - invTimeHorizon * relativePosition;
+                    float wLengthSqr = w.sqrMagnitude;
+                    float dotProduct1 = Vector2.Dot(w, relativePosition);
+
+                    if (dotProduct1 < 0f && dotProduct1 * dotProduct1 > combinedRadiusSqr * wLengthSqr)
+                    {
+                        // 投影在截断圆上（即将正面撞上）：沿圆周切线避让
+                        float wLength = Mathf.Sqrt(wLengthSqr);
+                        Vector2 unitW = wLength > Epsilon ? w / wLength : new Vector2(0f, -1f);
+                        line.Direction = new Vector2(unitW.y, -unitW.x);
+                        u = (combinedRadius * invTimeHorizon - wLength) * unitW;
+                    }
+                    else
+                    {
+                        // 投影在两条切线腿上（会擦着过去）：沿切线避让
+                        float leg = Mathf.Sqrt(distSqr - combinedRadiusSqr);
+
+                        // 正面相遇时 det 只剩噪声级大小，双方互相挤开的微小横向偏移会让它
+                        // 逐帧翻符号，于是"从左绕"和"从右绕"来回切换（表现是左右甩头）。
+                        // 在这个近似平局的窄带里固定选边：按双方 Id 取一个对称的符号，
+                        // 两人算出来一致，不会各绕一边。
+                        float det = Det(relativePosition, w);
+                        if (Mathf.Abs(det) <= TieBreakSine * Mathf.Sqrt(distSqr * wLengthSqr))
+                        {
+                            det = ((agent.Id ^ other.Id) & 1) == 0 ? 1f : -1f;
+                        }
+
+                        if (det > 0f)
+                        {
+                            line.Direction = new Vector2(
+                                relativePosition.x * leg - relativePosition.y * combinedRadius,
+                                relativePosition.x * combinedRadius + relativePosition.y * leg) / distSqr;
+                        }
+                        else
+                        {
+                            line.Direction = -new Vector2(
+                                relativePosition.x * leg + relativePosition.y * combinedRadius,
+                                -relativePosition.x * combinedRadius + relativePosition.y * leg) / distSqr;
+                        }
+
+                        float dotProduct2 = Vector2.Dot(relativeVelocity, line.Direction);
+                        u = dotProduct2 * line.Direction - relativeVelocity;
+                    }
+                }
+                else
+                {
+                    // 已经叠在一起（大群堆叠时占绝大多数）：不参与速度规划，交给硬性分离慢慢压开。
+                    // 这种邻居给出的约束要求"以好几倍自身速度分开"，几十条叠在一起必然无解，
+                    // 解出来的方向逐帧乱跳——这正是原地抖、来回换向的来源。
+                    continue;
+                }
+
+                // 责任分摊：优先级低的让得多、优先级高的让得少；同级各让一半（互惠）
+                line.Point = velocity + GetResponsibilityShare(agent, other) * u;
+                OrcaLines[lineCount++] = line;
+            }
+
+            return lineCount;
+        }
+
+        /// <summary>自己在这对冲突里承担的避让比例。</summary>
+        private static float GetResponsibilityShare(GridAgent agent, GridAgent other)
+        {
+            if (other.AvoidancePriority < agent.AvoidancePriority)
+            {
+                return 0.65f;
+            }
+
+            if (other.AvoidancePriority > agent.AvoidancePriority)
+            {
+                return 0.35f;
+            }
+
+            return 0.5f;
+        }
+
+        #region 线性规划（RVO2 同款）
+
+        /// <summary>
+        /// 求满足 0..lineCount-1 条约束、且离 optVelocity 最近的速度。
+        /// 返回第一条无法满足的约束下标；全部满足时返回 lineCount。
+        /// </summary>
+        private static int LinearProgram2(Line[] lines, int lineCount, float radius, Vector2 optVelocity,
+            bool directionOpt, out Vector2 result)
+        {
+            if (directionOpt)
+            {
+                result = optVelocity * radius;
+            }
+            else if (optVelocity.sqrMagnitude > radius * radius)
+            {
+                result = optVelocity.normalized * radius;
+            }
+            else
+            {
+                result = optVelocity;
+            }
+
+            for (int i = 0; i < lineCount; i++)
+            {
+                if (Det(lines[i].Direction, lines[i].Point - result) > 0f)
+                {
+                    Vector2 tempResult = result;
+
+                    if (!LinearProgram1(lines, i, radius, optVelocity, directionOpt, ref result))
+                    {
+                        result = tempResult;
+                        return i;
+                    }
+                }
+            }
+
+            return lineCount;
+        }
+
+        /// <summary>在速度圆盘上、满足 0..lineNo-1 条约束的前提下，求离 optVelocity 最近的点。</summary>
+        private static bool LinearProgram1(Line[] lines, int lineNo, float radius, Vector2 optVelocity,
+            bool directionOpt, ref Vector2 result)
+        {
+            Line line = lines[lineNo];
+            float dotProduct = Vector2.Dot(line.Point, line.Direction);
+            float discriminant = dotProduct * dotProduct + radius * radius - line.Point.sqrMagnitude;
+            if (discriminant < 0f)
+            {
+                return false;
+            }
+
+            float sqrtDiscriminant = Mathf.Sqrt(discriminant);
+            float tLeft = -dotProduct - sqrtDiscriminant;
+            float tRight = -dotProduct + sqrtDiscriminant;
+
+            for (int i = 0; i < lineNo; i++)
+            {
+                Line other = lines[i];
+                float denominator = Det(line.Direction, other.Direction);
+                float numerator = Det(other.Direction, line.Point - other.Point);
+
+                if (Mathf.Abs(denominator) <= Epsilon)
+                {
+                    // 平行：如果约束方向相反，说明无解
+                    if (numerator < 0f)
+                    {
+                        return false;
+                    }
+
+                    continue;
+                }
+
+                float t = numerator / denominator;
+                if (denominator >= 0f)
+                {
+                    tRight = Mathf.Min(tRight, t);
+                }
+                else
+                {
+                    tLeft = Mathf.Max(tLeft, t);
+                }
+
+                if (tLeft > tRight)
+                {
+                    return false;
+                }
+            }
+
+            if (directionOpt)
+            {
+                result = tRight > 0f
+                    ? line.Point + tRight * line.Direction
+                    : line.Point + tLeft * line.Direction;
+            }
+            else
+            {
+                float t = Vector2.Dot(line.Direction, optVelocity - line.Point);
+
+                if (t > tRight)
+                {
+                    result = line.Point + tRight * line.Direction;
+                }
+                else if (t < tLeft)
+                {
+                    result = line.Point + tLeft * line.Direction;
+                }
+                else
+                {
+                    result = line.Point + t * line.Direction;
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>二维叉积。</summary>
+        private static float Det(Vector2 a, Vector2 b)
+        {
+            return a.x * b.y - a.y * b.x;
+        }
+
+        #endregion
+
+        /// <summary>
+        /// ORCA 只处理单位之间的避碰，静态墙要自己躲：
+        /// 解出来的速度如果会撞墙，就退化成沿墙的单轴滑动。
+        /// </summary>
+        private static Vector2 SlideAlongObstacle(NavGridSystem system, GridAgent agent, Vector2 velocity)
+        {
+            float speed = velocity.magnitude;
+            if (speed < 0.01f)
+            {
+                return velocity;
+            }
+
+            Vector2 position = agent.Position;
+            float lookAhead = Mathf.Max(agent.Radius * 2f, 1f);
+            Vector2 direction = velocity / speed;
+
+            if (system.IsPassable(position + direction * lookAhead, agent.AreaMask, agent.Radius))
+            {
+                return velocity;
+            }
+
+            Vector2 xSlide = new Vector2(velocity.x, 0f);
+            if (Mathf.Abs(xSlide.x) > 0.01f &&
+                system.IsPassable(position + new Vector2(Mathf.Sign(xSlide.x) * lookAhead, 0f),
+                    agent.AreaMask, agent.Radius))
+            {
+                return xSlide;
+            }
+
+            Vector2 ySlide = new Vector2(0f, velocity.y);
+            if (Mathf.Abs(ySlide.y) > 0.01f &&
+                system.IsPassable(position + new Vector2(0f, Mathf.Sign(ySlide.y) * lookAhead),
+                    agent.AreaMask, agent.Radius))
+            {
+                return ySlide;
+            }
+
+            // 三面都堵死：减速，交给 GridAgent 的落点拦截
+            return velocity * 0.3f;
         }
 
         /// <summary>
-        /// 硬性分离：已经和人叠在一起时按重叠量把位置推开，并消掉朝对方的速度分量。
+        /// 硬性分离：已经和人叠在一起时按重叠量把位置推开。
+        /// ORCA 只保证"不再往里撞"，深重叠还是要有位置层面的纠正。
+        /// 这里只改位置、不动速度——速度是"逻辑上的移动方向"，分离时顺手改它会让朝向跟着乱跳。
         /// </summary>
         public static void ResolveOverlap(NavGridSystem system, GridAgent agent, float dt)
         {
@@ -215,9 +482,6 @@ namespace UGS.NavGrid2D
                 // 自己站着（防守/阵型）时几乎不让位，避免被别人硬挤出一个缺口。
                 float weight = agent.HasPath ? (other.HasPath ? 0.5f : 1f) : 0.15f;
                 correction += direction * (overlap * weight);
-
-                // 消掉朝对方的速度分量，避免"顶牛"
-                agent.RemoveVelocityAlong(direction);
             }
 
             if (correction.sqrMagnitude <= 0.000001f)
@@ -225,7 +489,8 @@ namespace UGS.NavGrid2D
                 return;
             }
 
-            float maxStep = Mathf.Max(0.25f, agent.Speed) * dt + 0.02f;
+            correction *= Mathf.Clamp01(dt * SeparationRate);
+            float maxStep = SeparationSpeed * dt;
             if (correction.magnitude > maxStep)
             {
                 correction = correction.normalized * maxStep;
@@ -252,62 +517,6 @@ namespace UGS.NavGrid2D
             {
                 agent.Nudge(yOnly);
             }
-        }
-
-        /// <summary>
-        /// 前进方向上是否有比自己更优先的单位（数值小的优先级更高，同级按 Id 小的优先）。
-        /// 有就让行，没有就自己往前推：一堆单位里永远只有 Id 最小的那个在动，不会互相顶。
-        /// </summary>
-        private static bool HasHigherPriorityBlocker(GridAgent agent, Vector2 desiredDir, Vector2 position)
-        {
-            for (int i = 0; i < Neighbors.Count; i++)
-            {
-                GridAgent other = Neighbors[i];
-
-                Vector2 toOther = other.Position - position;
-                float forward = Vector2.Dot(toOther, desiredDir);
-                if (forward <= 0f)
-                {
-                    // 只让"挡在前进方向上"的人，身后的不管
-                    continue;
-                }
-
-                float reach = agent.Radius + other.Radius + 1f;
-                if (toOther.sqrMagnitude > reach * reach)
-                {
-                    continue;
-                }
-
-                if (other.AvoidancePriority < agent.AvoidancePriority ||
-                    (other.AvoidancePriority == agent.AvoidancePriority && other.Id < agent.Id))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        /// <summary>点到线段的最近距离。</summary>
-        private static float DistancePointToSegment(Vector2 point, Vector2 from, Vector2 to)
-        {
-            Vector2 segment = to - from;
-            float lengthSqr = segment.sqrMagnitude;
-            if (lengthSqr <= 0.000001f)
-            {
-                return Vector2.Distance(point, from);
-            }
-
-            float t = Mathf.Clamp01(Vector2.Dot(point - from, segment) / lengthSqr);
-            return Vector2.Distance(point, from + segment * t);
-        }
-
-        private static Vector2 Rotate(Vector2 vector, float degrees)
-        {
-            float radians = degrees * Mathf.Deg2Rad;
-            float cos = Mathf.Cos(radians);
-            float sin = Mathf.Sin(radians);
-            return new Vector2(vector.x * cos - vector.y * sin, vector.x * sin + vector.y * cos);
         }
     }
 }

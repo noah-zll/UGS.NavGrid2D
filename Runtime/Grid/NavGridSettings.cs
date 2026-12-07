@@ -74,9 +74,6 @@ namespace UGS.NavGrid2D
         [Tooltip("分离死区：重叠小于该值不纠正")]
         public float OverlapDeadZone = 0.1f;
 
-        [Tooltip("最优候选方向得分低于该值就停下等待，避免绕着人群转圈")]
-        public float StopScoreThreshold = 0.3f;
-
         [Tooltip("路点切换阈值（世界单位）")]
         public float WaypointReach = 0.5f;
 

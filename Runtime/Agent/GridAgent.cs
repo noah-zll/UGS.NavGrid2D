@@ -54,12 +54,15 @@ namespace UGS.NavGrid2D
         /// <summary>路径被截断时最多再补几段（每段一次 A*）。</summary>
         private const int MaxStitchSegments = 1;
 
-        /// <summary>停滞判定：0.5 秒内位移不到 0.12 世界单位就算"推不动"。</summary>
+        /// <summary>停滞判定：0.5 秒内剩余路程缩短不到 0.12 世界单位就算"推不动"。</summary>
         private const float StallTime = 0.5f;
         private const float StallDistance = 0.12f;
 
-        /// <summary>推不动之后先停这么久再重试：比一直在原地挤、一直抖要自然。</summary>
-        private const float StallHold = 0.25f;
+        /// <summary>
+        /// 推不动之后先停这么久再重试：比一直在原地挤、一直抖要自然。
+        /// 停住期间速度为零，朝向也不再被推来推去。
+        /// </summary>
+        private const float StallHold = 0.4f;
 
         /// <summary>
         /// 跟随移动目标时"距离 → 速度"的比例系数（1/秒）。
@@ -68,9 +71,26 @@ namespace UGS.NavGrid2D
         /// </summary>
         private const float FollowGain = 6f;
 
-        private Vector2 _progressPosition;
+        /// <summary>
+        /// 朝向最大角速度（度/秒）。避障解在对称局面（正面相遇、并肩挤过）里会在
+        /// 左右两侧之间换边，解出的速度方向可能一帧内翻到对面；直接套用就是"左右甩头"。
+        /// 按角速度追过去，表现成连贯地转弯。
+        /// </summary>
+        private const float MaxTurnDegreesPerSecond = 420f;
+
+        /// <summary>
+        /// 追踪到的"最小剩余路程"。停滞判定用它而不是用位移：
+        /// 被大群挤住时位置会被推着来回动，但离目标一点没近，按位移判会永远不算卡住。
+        /// </summary>
+        private float _progressRemaining = float.MaxValue;
         private float _stallTimer;
         private float _blockedHold;
+
+        /// <summary>
+        /// 当前朝向（单位向量），独立于 <see cref="Velocity"/>：位置被挡住时速度会被清零，
+        /// 但朝向要保留，否则下一帧重新起步又会朝反方向甩。
+        /// </summary>
+        private Vector2 _heading;
 
         private readonly List<NavPathPoint> _stitchBuffer = new List<NavPathPoint>(256);
 
@@ -629,7 +649,7 @@ namespace UGS.NavGrid2D
             _stuckTimer = 0f;
             _stallTimer = 0f;
             _blockedHold = 0f;
-            _progressPosition = Position;
+            _progressRemaining = float.MaxValue;
             PathEndPosition = target;
 
             if (_corners.Count == 0)
@@ -690,8 +710,9 @@ namespace UGS.NavGrid2D
             _hasPendingDestination = false;
             _stallTimer = 0f;
             _blockedHold = 0f;
-            _progressPosition = Position;
+            _progressRemaining = float.MaxValue;
             Velocity = Vector2.zero;
+            _heading = Vector2.zero;
             PathEndPosition = Position;
 
             // 跟随模式的卡住判定一起复位：否则站住一段时间后重新出发会立刻误判成"卡住"
@@ -716,19 +737,6 @@ namespace UGS.NavGrid2D
 
             Vector3 position = _transform.position;
             _transform.position = new Vector3(position.x + delta.x, position.y + delta.y, position.z);
-        }
-
-        /// <summary>
-        /// 去掉朝某个方向的速度分量（<paramref name="outward"/> 是从对方指向自己的外法线）。
-        /// 用于撞在一起时贴着对方滑开，而不是一直顶着。
-        /// </summary>
-        public void RemoveVelocityAlong(Vector2 outward)
-        {
-            float inward = Vector2.Dot(Velocity, outward);
-            if (inward < 0f)
-            {
-                Velocity -= outward * inward;
-            }
         }
 
         /// <summary>每帧推进（由宿主调用）。</summary>
@@ -766,6 +774,7 @@ namespace UGS.NavGrid2D
             if (!HasPath)
             {
                 Velocity = Vector2.zero;
+                _heading = Vector2.zero;
 
                 // 站住的单位也要参与分离，否则会被别人直接穿过
                 if (AvoidanceEnabled)
@@ -896,8 +905,10 @@ namespace UGS.NavGrid2D
             {
                 nextVelocity = AvoidanceSolver.Solve(_system, this, nextVelocity);
 
-                // 方向平滑：避障结果逐帧翻转时，直接套用会表现为原地抖动
-                nextVelocity = Vector2.Lerp(Velocity, nextVelocity, 1f - Mathf.Exp(-14f * dt));
+                // 转向限速：避障解在对称局面下会换到另一侧（擦肩时左右腿的选择），
+                // 直接套用就是"左右甩头"。限速后表现为连贯地转过去。
+                // 不用线性插值：两个方向相反时插值会经过零向量，朝向会突然翻面。
+                nextVelocity = LimitTurn(nextVelocity, MaxTurnDegreesPerSecond * dt);
             }
 
             Velocity = nextVelocity;
@@ -982,9 +993,43 @@ namespace UGS.NavGrid2D
         }
 
         /// <summary>
-        /// 停滞检测：有路径但位置推不动时，先原地停一小会儿再重试。
-        /// 只按速度判"卡住"是不够的——被人墙挡住时速度是有的（一直在推、在左右滑），
-        /// 只有位置不前进，表现就是原地抖。
+        /// 把目标速度的方向限制在"当前朝向 ±maxDegrees"内，速度大小不变。
+        /// 朝向存在 <see cref="_heading"/> 里而不是从 <see cref="Velocity"/> 反推：
+        /// 位置被挡住时速度会被清零，从零向量反推等于没有平滑，下一帧照样翻面。
+        /// </summary>
+        private Vector2 LimitTurn(Vector2 target, float maxDegrees)
+        {
+            float speed = target.magnitude;
+            if (speed < 0.0001f)
+            {
+                return target;
+            }
+
+            Vector2 targetDir = target / speed;
+            if (_heading.sqrMagnitude < 0.0001f)
+            {
+                _heading = targetDir;
+                return target;
+            }
+
+            float current = Mathf.Atan2(_heading.y, _heading.x) * Mathf.Rad2Deg;
+            float wanted = Mathf.Atan2(targetDir.y, targetDir.x) * Mathf.Rad2Deg;
+            float delta = Mathf.DeltaAngle(current, wanted);
+            if (Mathf.Abs(delta) <= maxDegrees)
+            {
+                _heading = targetDir;
+                return target;
+            }
+
+            float angle = (current + Mathf.Sign(delta) * maxDegrees) * Mathf.Deg2Rad;
+            _heading = new Vector2(Mathf.Cos(angle), Mathf.Sin(angle));
+            return _heading * speed;
+        }
+
+        /// <summary>
+        /// 停滞检测：有路径但推不动时，先原地停一小会儿再重试。
+        /// 判据是"剩余路程"而不是位移：被人墙挤住时位置会被推着来回动，
+        /// 按位移算永远算"有进展"，于是一直原地挤、一直抖；按路程算就能识别出"根本没靠近目标"。
         /// </summary>
         private void UpdateStall(Vector2 position, float dt)
         {
@@ -994,10 +1039,10 @@ namespace UGS.NavGrid2D
                 return;
             }
 
-            float required = StallDistance * StallDistance;
-            if ((position - _progressPosition).sqrMagnitude > required)
+            float remaining = MeasureRemainingPathLength(position);
+            if (remaining < _progressRemaining - StallDistance)
             {
-                _progressPosition = position;
+                _progressRemaining = remaining;
                 _stallTimer = 0f;
                 return;
             }
@@ -1009,8 +1054,23 @@ namespace UGS.NavGrid2D
             }
 
             _stallTimer = 0f;
-            _progressPosition = position;
+            _progressRemaining = remaining;
             _blockedHold = StallHold;
+        }
+
+        /// <summary>
+        /// 剩余路程 = 到当前路点的距离 + 之后各段之和。
+        /// 折线总长固定，所以被挤得左右乱动时这个值基本不变，只有真正沿路径前进才会减小。
+        /// </summary>
+        private float MeasureRemainingPathLength(Vector2 position)
+        {
+            float remaining = (_corners[_cornerIndex].Position - position).magnitude;
+            for (int i = _cornerIndex; i < _corners.Count - 1; i++)
+            {
+                remaining += (_corners[i + 1].Position - _corners[i].Position).magnitude;
+            }
+
+            return remaining;
         }
 
         /// <summary>
