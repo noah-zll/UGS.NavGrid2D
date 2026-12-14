@@ -4,24 +4,32 @@ using UnityEngine;
 namespace UGS.NavGrid2D
 {
     /// <summary>网格路径平滑：string pulling + 视线（LOS）校验，按层分段处理。</summary>
-    /// <remarks>跨层处（相邻格层号不同，即门户穿越）强制断开，不做跨层拉直。</remarks>
+    /// <remarks>
+    /// 跨层处（相邻格层号不同，即门户穿越）强制断开，不做跨层拉直。
+    /// 视线只看几何可通行性，不查人群：人群在寻路里只是"贵"，把它当墙做视线校验
+    /// 会让平滑结果随站位跳变（同一份格路径，每次平滑出来的拐点都不一样）。
+    /// </remarks>
     public static class PathSmoother
     {
         /// <summary>主线程共用实例。后台寻路线程各自持有 <see cref="PathSmootherContext"/>，不会走这里。</summary>
         private static readonly PathSmootherContext Default = new PathSmootherContext();
 
-        /// <summary>把格序列平滑成路点（含起点）。</summary>
+        /// <summary>
+        /// 把格序列平滑成路点（含起点）。
+        /// </summary>
+        /// <param name="startPoint">真实起点（不是起点格心）。</param>
+        /// <param name="exactGoal">true 时用 <paramref name="goalPoint"/> 作为真实终点，否则用末尾格心。</param>
         public static void Smooth(NavGrid grid, List<int> cells, int areaMask, float radius,
-            List<NavPathPoint> result, bool ignoreCrowd)
+            Vector2 startPoint, bool exactGoal, Vector2 goalPoint, List<NavPathPoint> result)
         {
-            Default.Smooth(grid, cells, areaMask, radius, result, ignoreCrowd);
+            Default.Smooth(grid, cells, areaMask, radius, startPoint, exactGoal, goalPoint, result);
         }
 
-        /// <summary>同一层内两点之间是否全程可通行（按半个格距采样）。</summary>
+        /// <summary>同一层内两点之间是否全程可通行（DDA 逐格）。</summary>
         public static bool HasLineOfSight(NavGrid grid, int layer, Vector2 from, Vector2 to, int areaMask,
-            float radius, Vector2 pathStart, Vector2 pathEnd, bool ignoreCrowd)
+            float radius)
         {
-            return Default.HasLineOfSight(grid, layer, from, to, areaMask, radius, pathStart, pathEnd, ignoreCrowd);
+            return Default.HasLineOfSight(grid, layer, from, to, areaMask, radius);
         }
     }
 
@@ -32,14 +40,11 @@ namespace UGS.NavGrid2D
     /// </summary>
     internal sealed class PathSmootherContext
     {
-        /// <summary>起点/终点周围不做单位阻挡的半径（世界单位）。</summary>
-        private const float EndpointExemptRadius = 1.5f;
-
         private readonly List<Vector2> _rawPoints = new List<Vector2>(512);
         private readonly List<int> _rawLayers = new List<int>(512);
 
         public void Smooth(NavGrid grid, List<int> cells, int areaMask, float radius,
-            List<NavPathPoint> result, bool ignoreCrowd)
+            Vector2 startPoint, bool exactGoal, Vector2 goalPoint, List<NavPathPoint> result)
         {
             result.Clear();
 
@@ -58,14 +63,20 @@ namespace UGS.NavGrid2D
                 _rawLayers.Add(grid.LayerOf(index));
             }
 
-            if (count == 1)
+            // 首尾换成真实坐标：平滑结果会被单位原样照着走，而单位实际站在格内任意位置。
+            // 用格心做校验等于"从格心出发能过"，贴着墙转角时格心能过的直线换个起点就切进墙里，
+            // 表现就是"路径明明有、却从有墙的地方过去"。
+            _rawPoints[0] = startPoint;
+            if (exactGoal && count > 1)
             {
-                result.Add(new NavPathPoint(_rawPoints[0], _rawLayers[0]));
-                return;
+                _rawPoints[count - 1] = goalPoint;
             }
 
-            Vector2 pathStart = _rawPoints[0];
-            Vector2 pathEnd = _rawPoints[count - 1];
+            if (count == 1)
+            {
+                result.Add(new NavPathPoint(exactGoal ? goalPoint : startPoint, _rawLayers[0]));
+                return;
+            }
 
             int runStart = 0;
             while (runStart < count)
@@ -86,8 +97,7 @@ namespace UGS.NavGrid2D
                     int farthest = anchor + 1;
                     for (int probe = runEnd; probe > anchor + 1; probe--)
                     {
-                        if (HasLineOfSight(grid, layer, _rawPoints[anchor], _rawPoints[probe], areaMask, radius,
-                                pathStart, pathEnd, ignoreCrowd))
+                        if (HasLineOfSight(grid, layer, _rawPoints[anchor], _rawPoints[probe], areaMask, radius))
                         {
                             farthest = probe;
                             break;
@@ -109,37 +119,17 @@ namespace UGS.NavGrid2D
         /// 逐格穿过（DDA）而不是按固定步长采样：采样会漏掉"擦着建筑角"的情况
         /// ——两端采样点都落在可走格，但线段刚好切过挡块的一角，
         /// 单位走过去后当前格被判不可走，上层把它纠正回最近可走格，表现为原地抽搐。
-        /// 除了静态可走，还要避开被单位占据的格：否则 A* 绕开的人群会被平滑一步拉直穿过去。
-        /// 路径起点/终点附近放行，避免被自己或目标那个人卡死。
         /// </remarks>
         public bool HasLineOfSight(NavGrid grid, int layer, Vector2 from, Vector2 to, int areaMask,
-            float radius, Vector2 pathStart, Vector2 pathEnd, bool ignoreCrowd)
+            float radius)
         {
-            float exemptSqr = EndpointExemptRadius * EndpointExemptRadius;
             int layerOffset = layer * grid.LayerCellCount;
             int side = grid.Side;
             int clearanceNeed = NavGrid.ClearanceNeed(radius);
 
             bool CellPassable(int cx, int cy)
             {
-                if (!grid.IsPassableWithClearance(layerOffset + cx * side + cy, areaMask, clearanceNeed))
-                {
-                    return false;
-                }
-
-                if (ignoreCrowd)
-                {
-                    return true;
-                }
-
-                Vector2 center = grid.CellCenter(cx, cy);
-                if ((center - pathStart).sqrMagnitude <= exemptSqr ||
-                    (center - pathEnd).sqrMagnitude <= exemptSqr)
-                {
-                    return true;
-                }
-
-                return !grid.IsStaticBlockedAt(cx, cy);
+                return grid.IsPassableWithClearance(layerOffset + cx * side + cy, areaMask, clearanceNeed);
             }
 
             float cellSize = grid.Settings.CellSize;
@@ -172,12 +162,19 @@ namespace UGS.NavGrid2D
             // 正常走过格数上限；多余几次留给浮点误差
             int guard = Mathf.Abs(endX - x) + Mathf.Abs(endY - y) + 4;
 
+            // 起点所在格不参与判定：单位已经站在那里了（可能刚被新墙/建筑压住，
+            // 也可能正卡在门口）。要求它"可站"会让所有从这种位置出发的路径都变成不可走，
+            // 单位就永远出不来。真正要保证的是"从当前位置直线走出去的路上不再穿墙"。
+            bool skipStartCell = true;
+
             while (true)
             {
-                if (!CellPassable(x, y))
+                if (!skipStartCell && !CellPassable(x, y))
                 {
                     return false;
                 }
+
+                skipStartCell = false;
 
                 if (x == endX && y == endY)
                 {
@@ -186,7 +183,9 @@ namespace UGS.NavGrid2D
 
                 if (guard-- <= 0)
                 {
-                    return true;
+                    // 正常不会走到这里（每步都朝终点推一格）；真到了说明判定已不可靠，
+                    // 保守返回 false，宁可让上层换一条路，也不要放行一条可能穿墙的直线。
+                    return false;
                 }
 
                 if (tMaxX < tMaxY - 1e-6f)

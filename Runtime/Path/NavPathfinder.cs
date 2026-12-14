@@ -16,9 +16,6 @@ namespace UGS.NavGrid2D
     {
         private const float DiagonalLength = 1.41421356f;
 
-        /// <summary>起点/终点周围不做"单位阻挡"的半径（世界单位）。</summary>
-        private const float EndpointExemptRadius = 1.5f;
-
         /// <summary>门户穿越的最小代价，避免跨层变成免费捷径。</summary>
         private const float MinPortalCost = 0.5f;
 
@@ -129,16 +126,11 @@ namespace UGS.NavGrid2D
             goalLayer = Mathf.Clamp(goalLayer, 0, grid.LayerCount - 1);
 
             int startIndex = grid.GlobalIndex(startLayer, grid.CellIndex(start));
-            if (!grid.IsPassable(startIndex, areaMask, radius))
-            {
-                if (!grid.SamplePosition(startLayer, start, areaMask, radius, radius + 1f, out Vector2 sampledStart))
-                {
-                    return NavPathStatus.Invalid;
-                }
 
-                startIndex = grid.GlobalIndex(startLayer, grid.CellIndex(sampledStart));
-            }
-
+            // 起点自己不可站（刚被新墙/建筑压住，或正卡在门口）：直接以它作为 A* 起点。
+            // 不能吸附到"最近可走格"——最近的格可能在墙的另一侧，路径就会从墙里穿过去，
+            // 而单位实际上过不去，表现就是"寻路直接从墙里走"。从不可站的格子起步是允许的，
+            // 单位会沿路径自己走出来（移动层的落点拦截本来也放行"当前不可站"的情况）。
             int goalIndex = grid.GlobalIndex(goalLayer, grid.CellIndex(goal));
             bool goalPassable = grid.IsPassable(goalIndex, areaMask, radius);
             Vector2 finalGoal = goal;
@@ -149,14 +141,29 @@ namespace UGS.NavGrid2D
                 if (grid.SamplePosition(goalLayer, goal, areaMask, radius, settings.NearestSearchRadius,
                         out Vector2 sampledGoal))
                 {
-                    goalIndex = grid.GlobalIndex(goalLayer, grid.CellIndex(sampledGoal));
-                    finalGoal = sampledGoal;
-                    goalPassable = true;
+                    int sampledIndex = grid.GlobalIndex(goalLayer, grid.CellIndex(sampledGoal));
+                    int startRegion = grid.Region[startIndex];
+
+                    // 吸附点必须和起点在同一连通分量里，否则只是"墙上/墙后最近的格子"：
+                    // 路径会绕一大圈到墙背后，或者干脆把人往墙里带。
+                    if (startRegion < 0 || grid.Region[sampledIndex] == startRegion)
+                    {
+                        goalIndex = sampledIndex;
+                        finalGoal = sampledGoal;
+                        goalPassable = true;
+                    }
                 }
             }
 
             if (startIndex == goalIndex)
             {
+                // 同一格也要给一个落点：格距 1 单位，格内仍可能差出一个身位。
+                // 返回空路径会让上层以为"已经到了"，人就停在半路不再动。
+                if (goalPassable && (start - finalGoal).sqrMagnitude > 0.0001f)
+                {
+                    corners.Add(new NavPathPoint(finalGoal, goalLayer));
+                }
+
                 return NavPathStatus.Complete;
             }
 
@@ -191,8 +198,9 @@ namespace UGS.NavGrid2D
             int goalY = goalCell % side;
             float heuristicScale = _heuristicWeight * cellSize;
 
-            // 没有"站着的单位"时整段静止占位判定都可以跳过
-            bool useCrowd = !ignoreCrowd && grid.HasStaticBlocks;
+            // 人群只作为"通行代价"参与搜索（见 CrowdCostAt），不做硬障碍：
+            // 把单位当墙会让同一个目标的路线随站位每半秒变一次，重算前后完全不是一个样子。
+            bool useCrowd = !ignoreCrowd;
 
             int startCell = startIndex % layerCells;
             int startX = startCell / side;
@@ -203,8 +211,6 @@ namespace UGS.NavGrid2D
             float bestHeuristic = Heuristic(startX, startY, goalX, goalY);
             int expansions = 0;
             bool reached = false;
-
-            float exemptSqr = EndpointExemptRadius * EndpointExemptRadius;
 
             while (_heapCount > 0 && expansions < expansionLimit)
             {
@@ -273,14 +279,6 @@ namespace UGS.NavGrid2D
                         continue;
                     }
 
-                    // 站着的单位当硬障碍：路径必须绕行；移动中的单位不写入阻挡。
-                    // 起点/终点附近豁免，否则会被自己或目标那个人卡死。
-                    if (useCrowd && grid.IsStaticBlockedAt(nx, ny) &&
-                        !IsNearEndpoint(grid, next, start, goal, exemptSqr))
-                    {
-                        continue;
-                    }
-
                     if (NeighborDx[i] != 0 && NeighborDy[i] != 0)
                     {
                         // 禁止穿角：两个正交格都必须可走
@@ -296,8 +294,10 @@ namespace UGS.NavGrid2D
                         continue;
                     }
 
+                    // 地形代价 × 人群代价：人多的地方"贵"，能绕就绕，但不会变成不可走
                     float step = NeighborDx[i] != 0 && NeighborDy[i] != 0 ? DiagonalLength : 1f;
-                    float cost = _gScore[current] + step * cellSize * (grid.Cost[next] / 10f);
+                    float crowdCost = useCrowd ? grid.CrowdCostAt(nx, ny) : 1f;
+                    float cost = _gScore[current] + step * cellSize * (grid.Cost[next] / 10f) * crowdCost;
 
                     if (_visit[next] != _token || cost < _gScore[next])
                     {
@@ -385,10 +385,18 @@ namespace UGS.NavGrid2D
                     int index = _cellPath[i];
                     corners.Add(new NavPathPoint(grid.CellCenter(grid.CellOf(index)), grid.LayerOf(index)));
                 }
+
+                // 终点用精确目标点，避免吸附到格心（这条分支没走平滑，只能在这里替换）
+                if (reached && corners.Count > 0)
+                {
+                    corners[corners.Count - 1] = new NavPathPoint(finalGoal, goalLayer);
+                }
             }
             else
             {
-                _smoother.Smooth(grid, _cellPath, areaMask, radius, corners, ignoreCrowd);
+                // 平滑的首尾直接用真实起点/终点（不是格心）：平滑出来的每一段都会被原样照着走，
+                // 用格心校验会让"从格心能过、从单位实际位置切角"的直线混进路径。
+                _smoother.Smooth(grid, _cellPath, areaMask, radius, start, reached, finalGoal, corners);
                 if (corners.Count > 0)
                 {
                     corners.RemoveAt(0);
@@ -397,12 +405,8 @@ namespace UGS.NavGrid2D
 
             if (reached)
             {
-                // 终点用精确目标点，避免吸附到格心
-                if (corners.Count > 0)
-                {
-                    corners[corners.Count - 1] = new NavPathPoint(finalGoal, goalLayer);
-                }
-                else
+                // 平滑分支的终点已经是精确目标点；这里只兜底"整条路径只有一个点"的情况
+                if (corners.Count == 0)
                 {
                     corners.Add(new NavPathPoint(finalGoal, goalLayer));
                 }
@@ -416,12 +420,6 @@ namespace UGS.NavGrid2D
             }
 
             return NavPathStatus.Partial;
-        }
-
-        private static bool IsNearEndpoint(NavGrid grid, int globalIndex, Vector2 start, Vector2 goal, float exemptSqr)
-        {
-            Vector2 center = grid.CellCenter(grid.CellOf(globalIndex));
-            return (center - start).sqrMagnitude <= exemptSqr || (center - goal).sqrMagnitude <= exemptSqr;
         }
 
         private static float Heuristic(int cx, int cy, int goalX, int goalY)

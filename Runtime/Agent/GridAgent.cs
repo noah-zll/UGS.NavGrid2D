@@ -42,7 +42,7 @@ namespace UGS.NavGrid2D
         /// 预算内搜不完时的重试启发权重：强启发会贴着障碍朝目标推进，展开量小得多，
         /// 代价是路径可能略长。只在正常搜索失败后才用。
         /// </summary>
-        private const float FallbackHeuristicWeight = 2.5f;
+        private const float FallbackHeuristicWeight = 1.5f;
 
         /// <summary>
         /// 强启发重试的预算（展开数/毫秒）：正常搜索失败才走这条，允许比常规大得多。
@@ -94,8 +94,33 @@ namespace UGS.NavGrid2D
 
         private readonly List<NavPathPoint> _stitchBuffer = new List<NavPathPoint>(256);
 
+        /// <summary>重试搜索（强启发/忽略人群）的输出缓冲：单独一份，失败时不会把主结果冲掉。</summary>
+        private readonly List<NavPathPoint> _retryBuffer = new List<NavPathPoint>(256);
+
         /// <summary>上一次寻路返回的状态，用于"目标没变、还没到重算时间"时直接复用。</summary>
         private NavPathStatus _lastStatus = NavPathStatus.Invalid;
+
+        /// <summary>
+        /// 当前路径是基于哪个网格/门户版本算出来的。
+        /// 版本没变说明障碍几何没变，就没必要重算——重算只会让 A* 给出另一条"等价"的路线。
+        /// </summary>
+        private int _pathGridVersion = -1;
+        private int _pathPortalVersion = -1;
+
+        /// <summary>
+        /// 当前路径已经"作废"：从当前位置直线走到下一个路点会穿过不可走格。
+        /// 触发后下一次下发目标不再复用旧路径，必须重新寻路。
+        /// </summary>
+        /// <remarks>
+        /// 只会因"环境变了"重算是不够的：单位被挤离折线、起点格被新墙压住、
+        /// 或者平滑出来的第一段本来就切着墙角，都会让路径的第一个路点根本走不到。
+        /// 这时如果还按"目标没变 + 网格版本没变"复用旧路径，就会一直朝那个走不到的点推，
+        /// 表现为原地蹭墙、路径看起来是一条穿墙的直线。
+        /// </remarks>
+        private bool _pathRefreshNeeded;
+
+        /// <summary>路点"已经过了"允许的横向偏差：再远就不算过了，避免被挤到侧面时一路跳拐点。</summary>
+        private const float CornerPassLateralTolerance = 0.75f;
 
         // 预算用尽时先记下目标，下一帧补算：直接返回失败会让上层以为"走不过去"
         private bool _hasPendingDestination;
@@ -146,36 +171,29 @@ namespace UGS.NavGrid2D
 
                 _followTarget = value;
                 _followDetourActive = false;
-                _followBlockedTime = 0f;
-                _followProgressPos = Position;
+                _followDetourUntil = 0f;
             }
         }
 
         private bool _followTarget;
 
-        /// <summary>跟随模式：是否正在使用"卡住才绕行"算出来的路径。</summary>
+        /// <summary>
+        /// 跟随模式：是否正在走"不可直达时算出来的绕行路径"。
+        /// </summary>
         private bool _followDetourActive;
 
-        /// <summary>跟随模式：绕行路径的有效期（到期回到直驱，避免一直绕远）。</summary>
+        /// <summary>跟随模式：绕行路径的最短重算间隔（目标一直在动，逐帧重算会来回换路）。</summary>
         private float _followDetourUntil;
 
-        /// <summary>跟随模式：连续"没有进展"的时间。</summary>
-        private float _followBlockedTime;
-
-        /// <summary>跟随模式：上一次判定"有进展"时的位置。</summary>
-        private Vector2 _followProgressPos;
-
-        /// <summary>跟随模式：连续这么久没有进展，才真正寻路绕行（秒）。</summary>
-        private const float FollowBlockedThreshold = 0.5f;
-
-        /// <summary>跟随模式：绕行路径沿用时长（秒）。</summary>
+        /// <summary>
+        /// 跟随模式：绕行路径的最短重算间隔（秒）。
+        /// </summary>
+        /// <remarks>
+        /// 原来这里的语义是"绕行 2 秒后强制回到直驱"，结果目标在墙后面时每 2 秒就会切回一条
+        /// 穿墙的直线路径，再去撞墙、再绕行——路径看起来就是"时对时错、来回变向"。
+        /// 现在是否直驱只看"有没有通视"，这个时长只用来限制目标移动后的重算频率。
+        /// </remarks>
         private const float FollowDetourDuration = 2f;
-
-        /// <summary>跟随模式：移动超过这个距离（世界单位）就算"有进展"。</summary>
-        private const float FollowProgressDistance = 0.5f;
-
-        /// <summary>跟随模式：目标比这个距离（平方）更近时说明是正常跟随，不算卡住。</summary>
-        private const float FollowBlockedMinDistanceSqr = 0.36f;
 
         /// <summary>
         /// 编队分组（-1 = 无）。局部避障把同组单位当透明：
@@ -344,10 +362,18 @@ namespace UGS.NavGrid2D
 
         /// <summary>
         /// 跟随移动目标的请求处理。
-        /// 目标每帧都在动，按固定间隔重算 A* 会让路线周期性来回换（表现就是一抖一抖），
-        /// 所以平时直接按直线追目标；只有连续卡住才真正算一条绕行路径，绕完再回到直驱。
-        /// 返回 false 表示这条请求需要走真正的寻路（绕行）。
         /// </summary>
+        /// <remarks>
+        /// 目标每帧都在动，按固定间隔重算 A* 会让路线周期性来回换（表现就是一抖一抖），
+        /// 所以"能直线走到"时直驱，走不到（中间隔着墙/建筑）时用真正的绕行路径。
+        ///
+        /// 判断依据从"是否卡住 0.5 秒"改成"有没有通视"：卡住判定跑在 Tick 里，
+        /// 目标在墙后面时表现为"撞墙 0.5 秒 → 绕行 2 秒 → 又切回直线 → 再撞墙"，
+        /// 路径在正确和穿墙之间反复切换，看起来就是"路径忽对忽错、来回变向"。
+        /// 通视判定是纯几何的，目标没被挡就永远是直驱，被挡就一直是绕行。
+        ///
+        /// 返回 false 表示这条请求需要走真正的寻路（绕行）。
+        /// </remarks>
         private bool TryResolveFollowRequest(Vector2 target, out NavPathStatus status)
         {
             // 目标没动、人已经站在上面：待着（不寻路）
@@ -366,32 +392,66 @@ namespace UGS.NavGrid2D
 
             _requestTarget = target;
 
-            // 绕行路径还在有效期：沿用它
-            if (_followDetourActive)
+            // 目标能被直线走到：直驱（末点每帧追最新目标，见 Tick）
+            if (HasClearLineTo(target))
             {
-                if (HasPath && Time.time < _followDetourUntil)
-                {
-                    status = _hasCompletePath ? NavPathStatus.Complete : NavPathStatus.Partial;
-                    return true;
-                }
-
                 _followDetourActive = false;
-            }
-
-            // 一直有进展：直驱（末点每帧追最新目标，见 Tick）
-            if (_followBlockedTime < FollowBlockedThreshold)
-            {
                 SetPathDirect(target);
                 status = NavPathStatus.Complete;
                 return true;
             }
 
-            // 真推不动了：交给真正的寻路绕行，绕行路径保留一小段时间
+            // 走不到：沿用已算好的绕行路径，避免目标微小移动就重算
+            if (_followDetourActive && HasPath && !_pathRefreshNeeded && Time.time < _followDetourUntil)
+            {
+                status = _hasCompletePath ? NavPathStatus.Complete : NavPathStatus.Partial;
+                return true;
+            }
+
+            // 交给真正的寻路绕行
             _followDetourActive = true;
             _followDetourUntil = Time.time + FollowDetourDuration;
-            _followBlockedTime = 0f;
             status = NavPathStatus.Invalid;
             return false;
+        }
+
+        /// <summary>本层内从当前位置到目标有没有通视（纯几何，不看人群）。</summary>
+        private bool HasClearLineTo(Vector2 target)
+        {
+            if (_system == null || _system.Grid == null)
+            {
+                return false;
+            }
+
+            return PathSmoother.HasLineOfSight(_system.Grid, Layer, Position, target, AreaMask, Radius);
+        }
+
+        /// <summary>
+        /// 校验"当前位置 → 下一个路点"这一段是否还走得通，走不通就把路径标记为作废。
+        /// </summary>
+        /// <remarks>
+        /// 这是"环境没变就不重算"的唯一安全阀：
+        /// 网格版本只能反映地图几何变了没有，反映不出单位自己被挤到哪去了；
+        /// 一旦剩余路径的起点已经不在能走的位置上，继续复用只会让人一直朝墙推。
+        /// </remarks>
+        private void CheckNextSegment()
+        {
+            if (_pathRefreshNeeded || _cornerIndex >= _corners.Count)
+            {
+                return;
+            }
+
+            NavGrid grid = _system != null ? _system.Grid : null;
+            if (grid == null)
+            {
+                return;
+            }
+
+            if (!PathSmoother.HasLineOfSight(grid, Layer, Position, _corners[_cornerIndex].Position, AreaMask,
+                    Radius))
+            {
+                _pathRefreshNeeded = true;
+            }
         }
 
         /// <summary>指定目标层（爬梯上墙等）；起点层始终是 <see cref="Layer"/>。</summary>
@@ -413,13 +473,16 @@ namespace UGS.NavGrid2D
                 return followStatus;
             }
 
-            // 已有路径且目标没怎么动时，不再重算：
-            // 否则频繁重算会让"绕行/直穿"来回翻转，走到一半就拐回去挤。
-            // Partial 路径同样复用（否则每帧重算，路径显示会不停跳动）；到达 Partial 终点后
-            // Tick 会 ResetPath，下次调用重新算下一段。
-            if (!FollowTarget && HasPath && Time.time < _nextRepathTime &&
-                (target - _requestTarget).sqrMagnitude <= TargetToleranceSqr)
+            // 已有路径的复用条件：目标没变，且障碍几何/门户也没变。
+            // 定时重算（原来的 2 秒）只是为了"环境变了重新规划"；环境没变时重算，
+            // 只会让人群代价、缓存命中、预算截断点这些无关因素把同一条路线算成另一个样子，
+            // 表现就是"走着走着重新规划，路线变味了"。真正走不动由停滞检测/上层纠偏触发重置。
+            if (!FollowTarget && HasPath && !_pathRefreshNeeded &&
+                (target - _requestTarget).sqrMagnitude <= TargetToleranceSqr &&
+                _system != null && _system.Grid != null &&
+                _pathGridVersion == _system.Grid.Version && _pathPortalVersion == _system.Portals.Version)
             {
+                _nextRepathTime = Time.time + RepathIntervalValue + RepathJitterValue;
                 return _hasCompletePath ? NavPathStatus.Complete : NavPathStatus.Partial;
             }
 
@@ -470,35 +533,42 @@ namespace UGS.NavGrid2D
 
             NavPathStatus status = _system.CalculatePath(Position, Layer, target, targetLayer, AreaMask, Radius,
                 _calculateBuffer, IgnoreCrowd, MaxPathExpansions, MaxPathMilliseconds);
+            bool truncated = _system.LastPathTruncated;
 
-            // 站着的单位只在起点/终点附近豁免：目标被人群围住时正常寻路会"到不了"，
-            // 于是路径停在中途、上层反复重算。这种情况退一步忽略人群再算一次。
-            if (status != NavPathStatus.Complete && !IgnoreCrowd)
-            {
-                NavPathStatus relaxed = _system.CalculatePath(Position, Layer, target, targetLayer, AreaMask, Radius,
-                    _calculateBuffer, true, MaxPathExpansions, MaxPathMilliseconds);
-                if (relaxed == NavPathStatus.Complete)
-                {
-                    status = relaxed;
-                }
-            }
-
-            // 预算内没搜完（长绕行）：换成强启发再搜一次。强启发会贴着障碍朝目标推进，
-            // 展开量小得多；它的"最近已展开点"通常也比普通搜索更靠近目标，所以即使仍是 Partial 也采用。
-            if (status != NavPathStatus.Complete && _system.LastPathTruncated)
+            // 预算内没搜完（长绕行）：换成强启发再搜一次。强启发会贴着障碍朝目标推进，展开量小得多。
+            // 这里必须保持"绕开站着的单位"——截断只是预算不够，不代表目标被人群围死。
+            if (status != NavPathStatus.Complete && truncated)
             {
                 NavPathStatus greedy = _system.CalculatePath(Position, Layer, target, targetLayer, AreaMask, Radius,
-                    _calculateBuffer, true, FallbackPathExpansions, FallbackPathMilliseconds,
+                    _retryBuffer, IgnoreCrowd, FallbackPathExpansions, FallbackPathMilliseconds,
                     FallbackHeuristicWeight);
                 if (greedy != NavPathStatus.Invalid)
                 {
+                    _calculateBuffer.Clear();
+                    _calculateBuffer.AddRange(_retryBuffer);
                     status = greedy;
+                    truncated = _system.LastPathTruncated;
+                }
+            }
+
+            // 搜完了还是到不了（不是预算问题）：多半是站着的单位把目标围住了。
+            // 这时才退一步忽略人群再搜一次，只接受完整路径。
+            if (status != NavPathStatus.Complete && !truncated && !IgnoreCrowd)
+            {
+                NavPathStatus relaxed = _system.CalculatePath(Position, Layer, target, targetLayer, AreaMask, Radius,
+                    _retryBuffer, true, FallbackPathExpansions, FallbackPathMilliseconds, FallbackHeuristicWeight);
+                if (relaxed == NavPathStatus.Complete)
+                {
+                    _calculateBuffer.Clear();
+                    _calculateBuffer.AddRange(_retryBuffer);
+                    status = relaxed;
+                    truncated = false;
                 }
             }
 
             // 只有"被展开上限截断"才值得补段继续算；
             // 整片区域都搜完还没到目标，说明目标真的不可达，补多少段都是同一个结果
-            if (status == NavPathStatus.Partial && _system.LastPathTruncated)
+            if (status == NavPathStatus.Partial && truncated)
             {
                 status = StitchPartialPath(target, targetLayer, status);
             }
@@ -506,6 +576,15 @@ namespace UGS.NavGrid2D
             LastPathExpansions = _system.LastPathExpansions;
             LastPathMilliseconds = _system.LastPathMilliseconds;
             LastPathTruncated = _system.LastPathTruncated;
+
+            // 重算结果比现有路径差（只算到中途）：保留原来那条能到达目标的路径。
+            // 同样只限"旧路径仍基于当前网格、且没被判定作废"，否则新墙建好后会一直沿用穿墙的旧路径。
+            if (status != NavPathStatus.Complete && !_pathRefreshNeeded && HasCompletePathTo(target) &&
+                IsPathVersionCurrent())
+            {
+                _lastStatus = NavPathStatus.Complete;
+                return _lastStatus;
+            }
 
             _hasCompletePath = status == NavPathStatus.Complete;
 
@@ -620,12 +699,24 @@ namespace UGS.NavGrid2D
             LastPathTruncated = job.Truncated;
 
             NavPathStatus status = job.Status;
+
+            // 重算结果比现有路径差（只算到中途）：保留原来那条能到达目标的路径。
+            // 但仅限"旧路径仍然基于当前网格、且没被判定作废"时——网格刚变过（新建了墙）、
+            // 或路径首段已经走不通时，再留着它就是让棋子沿着一条穿墙的旧路径一直撞墙。
+            if (status != NavPathStatus.Complete && !_pathRefreshNeeded && HasCompletePathTo(_asyncTarget) &&
+                IsPathVersionCurrent())
+            {
+                _lastStatus = NavPathStatus.Complete;
+                return;
+            }
+
             _lastStatus = status;
             _hasCompletePath = status == NavPathStatus.Complete;
 
             if (status == NavPathStatus.Complete)
             {
                 SetPath(job.Corners, _asyncTarget);
+                StampJobVersion(job);
                 return;
             }
 
@@ -633,7 +724,19 @@ namespace UGS.NavGrid2D
             if (status == NavPathStatus.Partial && job.Corners.Count > 0)
             {
                 SetPath(job.Corners, job.Corners[job.Corners.Count - 1].Position);
+                StampJobVersion(job);
             }
+        }
+
+        /// <summary>
+        /// 路径按"提交任务时"的网格/门户版本记账。
+        /// 后台算路的这几毫秒里地图可能刚好建了墙，路径是按旧网格算出来的；
+        /// 若记成落地那一刻的版本，代理会以为路径仍是最新，于是不再重算、直接从那堵墙里穿过去。
+        /// </summary>
+        private void StampJobVersion(NavPathJob job)
+        {
+            _pathGridVersion = job.GridVersion;
+            _pathPortalVersion = job.PortalVersion;
         }
 
         /// <summary>直接给定路径点（不含当前位置，含终点）。</summary>
@@ -650,12 +753,22 @@ namespace UGS.NavGrid2D
             _stallTimer = 0f;
             _blockedHold = 0f;
             _progressRemaining = float.MaxValue;
+            _pathRefreshNeeded = false;
             PathEndPosition = target;
 
             if (_corners.Count == 0)
             {
                 PathEndPosition = Position;
             }
+
+            RememberPathVersion();
+        }
+
+        /// <summary>记下这条路径是基于哪一版网格/门户算的，供"环境没变就不重算"判断。</summary>
+        private void RememberPathVersion()
+        {
+            _pathGridVersion = _system != null && _system.Grid != null ? _system.Grid.Version : -1;
+            _pathPortalVersion = _system != null ? _system.Portals.Version : -1;
         }
 
         private void SetPathDirect(Vector2 target)
@@ -665,7 +778,27 @@ namespace UGS.NavGrid2D
             _cornerIndex = 0;
             _stuckTimer = 0f;
             _hasCompletePath = true;
+            _pathRefreshNeeded = false;
             PathEndPosition = target;
+            RememberPathVersion();
+        }
+
+        /// <summary>当前是否已经有一条"能到达 <paramref name="target"/>（同一目标）"的完整路径。</summary>
+        private bool HasCompletePathTo(Vector2 target)
+        {
+            return _hasCompletePath && HasPath &&
+                   (PathEndPosition - target).sqrMagnitude <= TargetToleranceSqr;
+        }
+
+        /// <summary>当前这条路径是不是基于最新的网格/门户算出来的（环境没变过）。</summary>
+        private bool IsPathVersionCurrent()
+        {
+            if (_system == null || _system.Grid == null)
+            {
+                return false;
+            }
+
+            return _pathGridVersion == _system.Grid.Version && _pathPortalVersion == _system.Portals.Version;
         }
 
         /// <summary>是否能通过网格到达目标（不改变当前路径）。</summary>
@@ -708,17 +841,19 @@ namespace UGS.NavGrid2D
             _nextRepathTime = 0f;
             _hasCompletePath = false;
             _hasPendingDestination = false;
+            _pathRefreshNeeded = false;
             _stallTimer = 0f;
             _blockedHold = 0f;
             _progressRemaining = float.MaxValue;
             Velocity = Vector2.zero;
             _heading = Vector2.zero;
+            _pathGridVersion = -1;
+            _pathPortalVersion = -1;
             PathEndPosition = Position;
 
-            // 跟随模式的卡住判定一起复位：否则站住一段时间后重新出发会立刻误判成"卡住"
-            _followBlockedTime = 0f;
-            _followProgressPos = Position;
+            // 跟随模式的绕行状态一起复位：下次请求重新按通视判定直驱还是绕行
             _followDetourActive = false;
+            _followDetourUntil = 0f;
         }
 
         /// <summary>外部直接改写速度（冲锋刹车、转向等旧逻辑沿用）。</summary>
@@ -785,15 +920,32 @@ namespace UGS.NavGrid2D
                 return;
             }
 
-            // 跟随移动目标：末点每帧换成最新目标。否则走到旧点就判"到达"并复位路径，
+            // 跟随移动目标：完整路径的末点每帧换成最新目标。否则走到旧点就判"到达"并复位路径，
             // 接着等下一次重算，表现就是走两步停一下。
-            // Partial 路径也替换：Partial 的终点是"算不出完整路径时最近的可达点"，它不会跟着目标走，
-            // 成员走到那里就停住等下一次重算（表现就是"隔一会儿停一下"）。
-            // 顶墙的风险由 CanStand 兜住，真正到不了的地方会在下一次重算里改道。
-            if (FollowTarget && _corners.Count > 0)
+            // Partial 路径不换：它的终点是"最近可达点"，换成真正的目标就等于让人往墙里撞。
+            // 而且要确认"上一个路点 → 最新目标"仍然通视：目标跑到墙后面时硬换，
+            // 等于在一条正确的绕行路径尾巴上接一段穿墙直线。
+            if (FollowTarget && _hasCompletePath && _corners.Count > 0)
             {
-                _corners[_corners.Count - 1] = new NavPathPoint(_requestTarget, _corners[_corners.Count - 1].Layer);
+                NavGrid followGrid = _system != null ? _system.Grid : null;
+                Vector2 anchor = _cornerIndex < _corners.Count - 1
+                    ? _corners[_corners.Count - 2].Position
+                    : Position;
+                if (followGrid != null &&
+                    PathSmoother.HasLineOfSight(followGrid, Layer, anchor, _requestTarget, AreaMask, Radius))
+                {
+                    _corners[_corners.Count - 1] =
+                        new NavPathPoint(_requestTarget, _corners[_corners.Count - 1].Layer);
+                }
+                else
+                {
+                    _pathRefreshNeeded = true;
+                }
             }
+
+            // 每帧确认"从当前位置直线走到下一个路点"还通：被挤离折线、起点格刚被新墙压住，
+            // 都会让剩余路径从一个根本走不到的点开始。发现后标记重算。
+            CheckNextSegment();
 
             Vector2 position = Position;
             Vector2 final = _corners[_corners.Count - 1].Position;
@@ -824,10 +976,19 @@ namespace UGS.NavGrid2D
                 if (!passed)
                 {
                     Vector2 ahead = _corners[_cornerIndex + 1].Position - corner;
-                    if (ahead.sqrMagnitude > 1e-6f &&
-                        Vector2.Dot(position - corner, ahead) > 0.25f * ahead.magnitude)
+                    if (ahead.sqrMagnitude > 1e-6f)
                     {
-                        passed = true;
+                        Vector2 direction = ahead / ahead.magnitude;
+                        Vector2 relative = position - corner;
+                        float forward = Vector2.Dot(relative, direction);
+                        float lateral = Mathf.Abs(Vector2.Dot(relative, new Vector2(-direction.y, direction.x)));
+
+                        // "越过路点"还必须贴着折线。只看投影会把被挤到侧面的单位判成已经过了，
+                        // 于是一路跳过后面的拐点，最后只剩一条从当前位置直冲终点的直线（穿墙）。
+                        if (forward > 0.25f && lateral <= CornerPassLateralTolerance)
+                        {
+                            passed = true;
+                        }
                     }
                 }
 
@@ -959,27 +1120,6 @@ namespace UGS.NavGrid2D
             if (AvoidanceEnabled)
             {
                 AvoidanceSolver.ResolveOverlap(_system, this, dt);
-            }
-
-            // 跟随模式：追踪"有没有进展"。连续卡住超过阈值，上层才会真正寻路绕行。
-            // 目标就贴在身上（正常跟随的稳态）时不算卡住，否则会被误判成走不动
-            if (FollowTarget)
-            {
-                if ((_requestTarget - nextPosition).sqrMagnitude <= FollowBlockedMinDistanceSqr)
-                {
-                    _followBlockedTime = 0f;
-                    _followProgressPos = nextPosition;
-                }
-                else if ((nextPosition - _followProgressPos).sqrMagnitude >
-                         FollowProgressDistance * FollowProgressDistance)
-                {
-                    _followProgressPos = nextPosition;
-                    _followBlockedTime = 0f;
-                }
-                else if (!_followDetourActive)
-                {
-                    _followBlockedTime += dt;
-                }
             }
 
             if (Velocity.sqrMagnitude < 0.0025f)

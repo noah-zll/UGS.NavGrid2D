@@ -39,6 +39,15 @@ namespace UGS.NavGrid2D
         /// </summary>
         internal bool HighPriority;
 
+        /// <summary>
+        /// 提交任务时网格/门户的版本。
+        /// 结果落地时要按这两个版本记账（不是落地那一刻的版本）：
+        /// 计算期间地图可能刚好建了一堵墙，路径是按旧网格算的，
+        /// 若记成新版本，代理会认为"路径还是最新的"，于是永远不重算、直接从那堵墙里穿过去。
+        /// </summary>
+        internal int GridVersion;
+        internal int PortalVersion;
+
         /// <summary>结果路径点（不含起点，含终点）。</summary>
         public List<NavPathPoint> Corners { get; } = new List<NavPathPoint>(64);
 
@@ -79,8 +88,8 @@ namespace UGS.NavGrid2D
     /// <remarks>
     /// 后台线程只读网格数据，所以「重建网格」必须等所有在飞任务结束
     /// （见 <see cref="InFlight"/>，宿主 <see cref="NavGridSystem"/> 据此延后重建）。
-    /// 静态/人群数据（<c>StaticBlock</c>）每帧由主线程改写，这里不加锁：
-    /// 读到旧值最多让路径多绕开/少绕开一个人，不会造成穿墙，属于可接受的弱一致。
+    /// 人群密度（<c>Density</c>）每帧由主线程改写，这里不加锁：
+    /// 读到旧值只会让路径对人群的代价估计偏一点，不影响可走性，属于可接受的弱一致。
     /// </remarks>
     internal sealed class NavPathWorker
     {
@@ -203,35 +212,16 @@ namespace UGS.NavGrid2D
             bool reached = finder.ReachedGoal;
             bool truncated = finder.Truncated;
 
-            // 目标被人群围住时正常寻路会"到不了"：退一步忽略人群再算一次
-            if (status != NavPathStatus.Complete && job.RelaxCrowdOnFail && !job.IgnoreCrowd && !job.IsCancelled)
-            {
-                List<NavPathPoint> relaxed = state.Relaxed;
-                relaxed.Clear();
-                NavPathStatus relaxedStatus = finder.Search(job.Grid, job.Portals, job.StartLayer, job.Start,
-                    job.GoalLayer, job.Goal, job.AreaMask, job.Radius, relaxed, true, job.MaxExpansions,
-                    job.MaxMilliseconds, job.HeuristicWeight, job);
-
-                if (relaxedStatus == NavPathStatus.Complete)
-                {
-                    buffer.Clear();
-                    buffer.AddRange(relaxed);
-                    status = relaxedStatus;
-                    reached = true;
-                    truncated = false;
-                    expansions += finder.Expansions;
-                    milliseconds += finder.Milliseconds;
-                }
-            }
-
-            // 预算内没搜完（长绕行）：换强启发再搜一次，它会贴着障碍朝目标推进
+            // 预算内没搜完（长绕行）：换强启发再搜一次，它会贴着障碍朝目标推进。
+            // 注意必须保持"绕开站着的单位"：截断只是预算不够，不代表目标被人群围死；
+            // 一截断就改走忽略人群的路径，会让重算前后的路线完全变样（看起来就是"路径不对"）。
             if (status != NavPathStatus.Complete && truncated && job.GreedyFallback && !job.IsCancelled)
             {
                 List<NavPathPoint> greedy = state.Greedy;
                 greedy.Clear();
                 NavPathStatus greedyStatus = finder.Search(job.Grid, job.Portals, job.StartLayer, job.Start,
-                    job.GoalLayer, job.Goal, job.AreaMask, job.Radius, greedy, true, job.GreedyExpansions,
-                    job.GreedyMilliseconds, job.GreedyWeight, job);
+                    job.GoalLayer, job.Goal, job.AreaMask, job.Radius, greedy, job.IgnoreCrowd,
+                    job.GreedyExpansions, job.GreedyMilliseconds, job.GreedyWeight, job);
 
                 if (greedyStatus != NavPathStatus.Invalid)
                 {
@@ -240,6 +230,29 @@ namespace UGS.NavGrid2D
                     status = greedyStatus;
                     reached = finder.ReachedGoal;
                     truncated = finder.Truncated;
+                    expansions += finder.Expansions;
+                    milliseconds += finder.Milliseconds;
+                }
+            }
+
+            // 搜完了还是到不了（不是预算问题）：多半是站着的单位把目标围住了，
+            // 这时才退一步忽略人群再搜一次，并且只接受完整路径。
+            if (status != NavPathStatus.Complete && !truncated && job.RelaxCrowdOnFail && !job.IgnoreCrowd &&
+                !job.IsCancelled)
+            {
+                List<NavPathPoint> relaxed = state.Relaxed;
+                relaxed.Clear();
+                NavPathStatus relaxedStatus = finder.Search(job.Grid, job.Portals, job.StartLayer, job.Start,
+                    job.GoalLayer, job.Goal, job.AreaMask, job.Radius, relaxed, true, job.GreedyExpansions,
+                    job.GreedyMilliseconds, job.GreedyWeight, job);
+
+                if (relaxedStatus == NavPathStatus.Complete)
+                {
+                    buffer.Clear();
+                    buffer.AddRange(relaxed);
+                    status = relaxedStatus;
+                    reached = true;
+                    truncated = false;
                     expansions += finder.Expansions;
                     milliseconds += finder.Milliseconds;
                 }

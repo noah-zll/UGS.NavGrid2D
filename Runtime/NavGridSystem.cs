@@ -112,6 +112,9 @@ namespace UGS.NavGrid2D
 
         public int AgentCount => _agents.Count;
 
+        /// <summary>已登记的代理（只读视图，供调试可视化遍历）。</summary>
+        public IReadOnlyList<GridAgent> Agents => _agents;
+
         /// <summary>网格已构建完成，才可以把移动交给网格代理。</summary>
         public bool IsReady => Grid != null && Grid.Version > 0;
 
@@ -280,6 +283,8 @@ namespace UGS.NavGrid2D
                 MaxStitchSegments = maxStitchSegments,
                 FinalReachSqr = _settings.FinalReach * _settings.FinalReach,
                 HighPriority = highPriority,
+                GridVersion = Grid.Version,
+                PortalVersion = Portals.Version,
             };
 
             Worker.Submit(job);
@@ -340,7 +345,8 @@ namespace UGS.NavGrid2D
                 Crowd = ignoreCrowd ? 1 : 0,
             };
 
-            if (useCache && _pathCache.TryGetValue(key, out CachedPath cached) && cached.Corners != null)
+            if (useCache && _pathCache.TryGetValue(key, out CachedPath cached) && cached.Corners != null &&
+                IsCachedPathUsable(grid, startLayer, start, goalLayer, goal, areaMask, radius, cached))
             {
                 corners.AddRange(cached.Corners);
                 LastPathExpansions = cached.Expansions;
@@ -380,6 +386,42 @@ namespace UGS.NavGrid2D
             }
 
             return status;
+        }
+
+        /// <summary>
+        /// 缓存命中的路径能不能直接用。
+        /// 缓存键只记"起点格/终点格"，同一格里不同落点会命中同一条路径；
+        /// 而路径首段是从上一次的精确起点校验的，换个落点可能已经切进墙里，必须按真实起终点再验一遍。
+        /// </summary>
+        private static bool IsCachedPathUsable(NavGrid grid, int startLayer, Vector2 start, int goalLayer,
+            Vector2 goal, int areaMask, float radius, CachedPath cached)
+        {
+            NavPathPoint[] corners = cached.Corners;
+            if (corners.Length == 0)
+            {
+                return false;
+            }
+
+            // 首段：真实起点 → 第一个路点
+            if (!PathSmoother.HasLineOfSight(grid, startLayer, start, corners[0].Position, areaMask, radius))
+            {
+                return false;
+            }
+
+            // 末段：缓存的终点是上一次请求的精确目标，换成这次的真实目标要能直达
+            if (cached.Status == NavPathStatus.Complete)
+            {
+                NavPathPoint last = corners[corners.Length - 1];
+                Vector2 from = corners.Length >= 2 ? corners[corners.Length - 2].Position : start;
+                int fromLayer = corners.Length >= 2 ? corners[corners.Length - 2].Layer : startLayer;
+                if (fromLayer == last.Layer &&
+                    !PathSmoother.HasLineOfSight(grid, last.Layer, from, goal, areaMask, radius))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         /// <summary>
@@ -613,15 +655,8 @@ namespace UGS.NavGrid2D
 
                 if (grid != null && agent.Enabled)
                 {
-                    // 人群密度：用于调试热力
+                    // 人群密度：寻路把它折算成通行代价（只影响"贵不贵"，不影响"能不能走"）
                     grid.AddDensity(position);
-
-                    // 只有"站够了时间还没动"的单位才写寻路阻挡：
-                    // 站着的必须绕，走着的互相不挡；加延迟避免状态逐帧翻转引起全图改路
-                    if (agent.StaticTime >= _settings.StaticBlockDelay)
-                    {
-                        grid.AddStaticBlock(position);
-                    }
                 }
 
                 long key = MakeBucketKey(

@@ -137,11 +137,102 @@ namespace UGS.NavGrid2D
 
         public NavPortal this[int index] => _portals[index];
 
+        /// <summary>批量替换期间的旧内容快照：批量结束时内容没变就不抬版本。</summary>
+        private readonly List<NavPortal> _batchSnapshot = new List<NavPortal>(64);
+        private bool _batch;
+
+        /// <summary>
+        /// 开始一次"整体重建"：此后到 <see cref="EndBatch"/> 之间的增删都不抬版本，
+        /// 结束时和旧内容比较，真的变了才抬。
+        /// </summary>
+        /// <remarks>
+        /// 门户通常在地图刷新时整体重建（梯子、城门都重算一遍），但绝大多数时候内容是一样的。
+        /// 无条件抬版本会让所有代理认为"环境变了"而重算路径，表现就是走着走着路线变了。
+        /// </remarks>
+        public void BeginBatch()
+        {
+            _batch = true;
+            _batchSnapshot.Clear();
+            _batchSnapshot.AddRange(_portals);
+        }
+
+        /// <summary>结束整体重建：内容有变化才抬版本。</summary>
+        public void EndBatch()
+        {
+            if (!_batch)
+            {
+                return;
+            }
+
+            _batch = false;
+            if (SameContent(_batchSnapshot, _portals))
+            {
+                _batchSnapshot.Clear();
+                return;
+            }
+
+            _batchSnapshot.Clear();
+            Version++;
+        }
+
+        private static bool SameContent(List<NavPortal> a, List<NavPortal> b)
+        {
+            if (a.Count != b.Count)
+            {
+                return false;
+            }
+
+            if (a.Count == 0)
+            {
+                return true;
+            }
+
+            // 重建顺序可能变（HashSet 遍历），按内容排序后再比
+            List<NavPortal> left = new List<NavPortal>(a);
+            List<NavPortal> right = new List<NavPortal>(b);
+            left.Sort(ComparePortal);
+            right.Sort(ComparePortal);
+
+            for (int i = 0; i < left.Count; i++)
+            {
+                NavPortal x = left[i];
+                NavPortal y = right[i];
+                if (x.Kind != y.Kind || x.CellA != y.CellA || x.CellB != y.CellB ||
+                    x.Bidirectional != y.Bidirectional || x.Enabled != y.Enabled ||
+                    !Mathf.Approximately(x.TraverseSpeed, y.TraverseSpeed))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static int ComparePortal(NavPortal x, NavPortal y)
+        {
+            if (x.CellA != y.CellA)
+            {
+                return x.CellA.CompareTo(y.CellA);
+            }
+
+            if (x.CellB != y.CellB)
+            {
+                return x.CellB.CompareTo(y.CellB);
+            }
+
+            if (x.Kind != y.Kind)
+            {
+                return x.Kind.CompareTo(y.Kind);
+            }
+
+            return x.Enabled.CompareTo(y.Enabled);
+        }
+
         public void Clear()
         {
             _portals.Clear();
             _cells.Clear();
-            Version++;
+            BumpVersion();
         }
 
         /// <summary>登记一个门户，返回其索引。</summary>
@@ -156,7 +247,7 @@ namespace UGS.NavGrid2D
                 AddAdjacency(portal.CellB, index);
             }
 
-            Version++;
+            BumpVersion();
             return index;
         }
 
@@ -175,7 +266,7 @@ namespace UGS.NavGrid2D
 
             portal.Enabled = enabled;
             _portals[index] = portal;
-            Version++;
+            BumpVersion();
         }
 
         public void RemoveAt(int index)
@@ -196,6 +287,16 @@ namespace UGS.NavGrid2D
 
             // 索引整体前移，邻接表需要整体重建
             RebuildAdjacency();
+            BumpVersion();
+        }
+
+        private void BumpVersion()
+        {
+            if (_batch)
+            {
+                return;
+            }
+
             Version++;
         }
 

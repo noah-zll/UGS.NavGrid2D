@@ -67,10 +67,14 @@ namespace UGS.NavGrid2D
         [Tooltip("同时在算的寻路任务上限，超出的请求挂起到下一帧")]
         public int MaxConcurrentPathJobs = 8;
 
-        [Header("代理")]
-        [Tooltip("单位要静止这么久才被当作寻路墙（秒）")]
-        public float StaticBlockDelay = 0.5f;
+        [Header("人群代价")]
+        [Tooltip("人群密度折算成通行代价的系数（密度每单位 +2）：0.08 表示每单位让格子的代价 +16%")]
+        public float CrowdCostPerDensity = 0.08f;
 
+        [Tooltip("人群代价倍率上限：人群再密也不会让一条路贵过这么多倍")]
+        public float CrowdCostMax = 3f;
+
+        [Header("代理")]
         [Tooltip("分离死区：重叠小于该值不纠正")]
         public float OverlapDeadZone = 0.1f;
 

@@ -41,14 +41,12 @@ namespace UGS.NavGrid2D
         /// <summary>连通分量编号，-1 表示不可通行。跨层唯一，可直接比较。</summary>
         public readonly int[] Region;
 
-        /// <summary>人群密度（障碍快照格，每个单位 +2）。仅用于调试热力与统计。</summary>
-        public readonly byte[] Density;
-
         /// <summary>
-        /// 静止单位的占位（障碍快照格，每个单位 +2）。
-        /// 寻路把这些格当作硬障碍：站着的单位必须绕行；正在移动的单位不写入这里。
+        /// 人群密度（障碍快照格，每个单位 +2）。
+        /// 寻路把它折算成"通行代价"（走得贵，但能走），不做硬障碍：
+        /// 把单位当墙会让障碍集合每半秒变一次，同一条需求前后两次算出来的路线完全不同。
         /// </summary>
-        public readonly byte[] StaticBlock;
+        public readonly byte[] Density;
 
         public NavGridSettings Settings => _settings;
 
@@ -67,12 +65,6 @@ namespace UGS.NavGrid2D
         /// <summary>网格版本，构建/更新后自增，用于缓存失效。</summary>
         public int Version { get; private set; }
 
-        /// <summary>
-        /// 当前是否登记了"站着的单位"。false 时寻路可以完全跳过静止占位判定，
-        /// 省掉每个节点十几个障碍快照查询（长搜索里这是主要开销之一）。
-        /// </summary>
-        public bool HasStaticBlocks { get; private set; }
-
         public NavGrid(NavGridSettings settings)
         {
             _settings = settings ?? new NavGridSettings();
@@ -87,7 +79,6 @@ namespace UGS.NavGrid2D
             Clearance = new byte[_cellCount];
             Region = new int[_cellCount];
             Density = new byte[_obstacleSide * _obstacleSide];
-            StaticBlock = new byte[_obstacleSide * _obstacleSide];
 
             int perCell = Mathf.Max(1, _settings.CellsPerObstacleCell);
             _crowdCellMap = new int[_side];
@@ -486,8 +477,6 @@ namespace UGS.NavGrid2D
         public void ClearCrowd()
         {
             System.Array.Clear(Density, 0, Density.Length);
-            System.Array.Clear(StaticBlock, 0, StaticBlock.Length);
-            HasStaticBlocks = false;
         }
 
         /// <summary>把一个单位登记到它所在的障碍快照格（每人 +2）。</summary>
@@ -497,39 +486,6 @@ namespace UGS.NavGrid2D
             if (Density[index] < byte.MaxValue - 2)
             {
                 Density[index] += 2;
-            }
-        }
-
-        /// <summary>
-        /// 登记一个"站着不动"的单位，寻路会把它当墙。
-        /// 向四邻膨胀一格：单位半径 0.5 时两者之间需要 1.0 净空，
-        /// 不膨胀会在网格里留下"假缝隙"，路径就从那里钻过去。
-        /// </summary>
-        public void AddStaticBlock(Vector2 world)
-        {
-            int x = WorldToCrowdCell(world.x);
-            int y = WorldToCrowdCell(world.y);
-
-            MarkStatic(x, y);
-            MarkStatic(x - 1, y);
-            MarkStatic(x + 1, y);
-            MarkStatic(x, y - 1);
-            MarkStatic(x, y + 1);
-        }
-
-        private void MarkStatic(int x, int y)
-        {
-            int side = _obstacleSide;
-            if (x < 0 || x >= side || y < 0 || y >= side)
-            {
-                return;
-            }
-
-            int index = x * side + y;
-            if (StaticBlock[index] < byte.MaxValue - 2)
-            {
-                StaticBlock[index] += 2;
-                HasStaticBlocks = true;
             }
         }
 
@@ -546,20 +502,21 @@ namespace UGS.NavGrid2D
             return Mathf.Clamp(Mathf.FloorToInt((world + _settings.WorldHalf) / size), 0, _obstacleSide - 1);
         }
 
-        /// <summary>该格是否被"站着的单位"占据（寻路视作硬障碍）。人群数据不分层。</summary>
-        public bool IsStaticBlocked(int globalIndex)
-        {
-            int cell = CellOf(globalIndex);
-            return IsStaticBlockedAt(cell / _side, cell % _side);
-        }
-
         /// <summary>
-        /// 按格坐标查静止占位。寻路内循环每个节点要查多个邻格，
-        /// 这里用预计算表换掉除法（<see cref="IsStaticBlocked"/> 每次要算两次除法 + 两次 Clamp）。
+        /// 该格的通行代价倍率（1 = 没人；人越多越贵，但永远能走）。
+        /// 人群只影响"愿不愿意走这里"，不影响"能不能走"——是否可走只看几何，
+        /// 这样站位的微小变化不会把某条路整条掐断，路线在重算之间保持稳定。
         /// </summary>
-        public bool IsStaticBlockedAt(int cellX, int cellY)
+        public float CrowdCostAt(int cellX, int cellY)
         {
-            return StaticBlock[_crowdCellMap[cellX] * _obstacleSide + _crowdCellMap[cellY]] >= 2;
+            byte density = Density[_crowdCellMap[cellX] * _obstacleSide + _crowdCellMap[cellY]];
+            if (density == 0)
+            {
+                return 1f;
+            }
+
+            float cost = 1f + density * _settings.CrowdCostPerDensity;
+            return cost > _settings.CrowdCostMax ? _settings.CrowdCostMax : cost;
         }
 
         #endregion
