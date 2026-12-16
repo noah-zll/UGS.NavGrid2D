@@ -16,6 +16,15 @@ namespace UGS.NavGrid2D
         /// <summary>不可通行标记。</summary>
         public const byte Impassable = byte.MaxValue;
 
+        /// <summary>通道限制：无限制。</summary>
+        public const byte ChannelNone = 0;
+
+        /// <summary>通道限制：只能沿 X 方向穿过（竖门 / 纵向排列的门口）。</summary>
+        public const byte ChannelX = 1;
+
+        /// <summary>通道限制：只能沿 Y 方向穿过（横门 / 横向排列的门口）。</summary>
+        public const byte ChannelY = 2;
+
         private readonly NavGridSettings _settings;
         private int[] _regionQueue;
 
@@ -40,6 +49,12 @@ namespace UGS.NavGrid2D
 
         /// <summary>连通分量编号，-1 表示不可通行。跨层唯一，可直接比较。</summary>
         public readonly int[] Region;
+
+        /// <summary>
+        /// 通道轴：<see cref="ChannelNone"/> = 普通格，<see cref="ChannelX"/> / <see cref="ChannelY"/> = 只能沿该轴穿过。
+        /// 用于门、窗口这类“能走但只能顺着走”的格子：挡住斜穿，避免一条斜线横跨好几个并排的门口。
+        /// </summary>
+        public readonly byte[] Channel;
 
         /// <summary>
         /// 人群密度（障碍快照格，每个单位 +2）。
@@ -78,6 +93,7 @@ namespace UGS.NavGrid2D
             Cost = new byte[_cellCount];
             Clearance = new byte[_cellCount];
             Region = new int[_cellCount];
+            Channel = new byte[_cellCount];
             Density = new byte[_obstacleSide * _obstacleSide];
 
             int perCell = Mathf.Max(1, _settings.CellsPerObstacleCell);
@@ -123,6 +139,7 @@ namespace UGS.NavGrid2D
                 Cost[i] = 10;
                 Clearance[i] = 0;
                 Region[i] = -1;
+                Channel[i] = ChannelNone;
             }
 
             RegionCount = 0;
@@ -182,6 +199,51 @@ namespace UGS.NavGrid2D
             {
                 Region[index] = -1;
             }
+        }
+
+        /// <summary>
+        /// 设置单格的通道轴（0 = 无限制）。只影响“怎么穿过”，不影响“能不能站”。
+        /// </summary>
+        public void SetChannel(int layer, int cellX, int cellY, byte channel)
+        {
+            if (cellX < 0 || cellX >= Side || cellY < 0 || cellY >= Side)
+            {
+                return;
+            }
+
+            Channel[layer * LayerCellCount + cellX * Side + cellY] = channel;
+        }
+
+        /// <summary>
+        /// 从 <paramref name="fromIndex"/> 走到 <paramref name="toIndex"/> 是否允许：
+        /// 两端任意一端是通道格时，这一步必须正好沿它的轴，斜穿/横穿都不行。
+        /// </summary>
+        public bool AllowsStep(int fromIndex, int toIndex, int dx, int dy)
+        {
+            byte fromChannel = Channel[fromIndex];
+            if (fromChannel != ChannelNone && !AllowsDirection(fromChannel, dx, dy))
+            {
+                return false;
+            }
+
+            byte toChannel = Channel[toIndex];
+            return toChannel == ChannelNone || AllowsDirection(toChannel, dx, dy);
+        }
+
+        private static bool AllowsDirection(byte channel, int dx, int dy)
+        {
+            if (dx == 0 && dy == 0)
+            {
+                return true;
+            }
+
+            // 通道格不允许斜着穿，也不允许横着穿（必须顺着轴走）
+            if (dx != 0 && dy != 0)
+            {
+                return false;
+            }
+
+            return channel == ChannelX ? dx != 0 : dy != 0;
         }
 
         /// <summary>两遍 chamfer 距离变换，得到所有层的 clearance（单位 0.25 世界单位）。</summary>

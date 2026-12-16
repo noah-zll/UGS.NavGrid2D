@@ -26,12 +26,17 @@ namespace UGS.NavGrid2D
     {
         private readonly NavGridSettings _settings;
         private readonly byte[] _cells;
+        private readonly byte[] _channels;
 
-        public NavGridObstacleMap(NavGridSettings settings, byte[] buffer)
+        public NavGridObstacleMap(NavGridSettings settings, byte[] buffer, byte[] channels = null)
         {
             _settings = settings;
             _cells = buffer;
+            _channels = channels ?? new byte[settings.ObstacleSide * settings.ObstacleSide * settings.Layers];
         }
+
+        /// <summary>通道轴快照（按层分块，索引与 <see cref="_cells"/> 一致）。</summary>
+        public byte[] Channels => _channels;
 
         public int Side => _settings.ObstacleSide;
 
@@ -43,6 +48,27 @@ namespace UGS.NavGrid2D
         public void Clear()
         {
             System.Array.Clear(_cells, 0, _cells.Length);
+            System.Array.Clear(_channels, 0, _channels.Length);
+        }
+
+        /// <summary>
+        /// 把一个格子标成“通道”：能走，但只能沿 <paramref name="channel"/> 指定的轴穿过
+        /// （<see cref="NavGrid.ChannelX"/> / <see cref="NavGrid.ChannelY"/>）。
+        /// 用于门、窗口这类定向通道；未被标记为通道时与普通格一致。
+        /// </summary>
+        public void MarkChannel(int x, int y, byte channel)
+        {
+            MarkChannel(0, x, y, channel);
+        }
+
+        public void MarkChannel(int layer, int x, int y, byte channel)
+        {
+            if (layer < 0 || layer >= LayerCount || x < 0 || x >= Side || y < 0 || y >= Side)
+            {
+                return;
+            }
+
+            _channels[layer * LayerCellCount + x * Side + y] = channel;
         }
 
         #region 地面层

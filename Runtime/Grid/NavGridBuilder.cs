@@ -17,6 +17,8 @@ namespace UGS.NavGrid2D
         private readonly NavGridSettings _settings;
         private readonly byte[] _snapshot;
         private readonly byte[] _current;
+        private readonly byte[] _channelSnapshot;
+        private readonly byte[] _channelCurrent;
         private readonly NavGridObstacleMap _map;
 
         private readonly int[] _dirtyMinX;
@@ -34,7 +36,9 @@ namespace UGS.NavGrid2D
             int count = _settings.ObstacleSide * _settings.ObstacleSide * layerCount;
             _snapshot = new byte[count];
             _current = new byte[count];
-            _map = new NavGridObstacleMap(_settings, _current);
+            _channelSnapshot = new byte[count];
+            _channelCurrent = new byte[count];
+            _map = new NavGridObstacleMap(_settings, _current, _channelCurrent);
 
             _dirtyMinX = new int[layerCount];
             _dirtyMinY = new int[layerCount];
@@ -47,6 +51,7 @@ namespace UGS.NavGrid2D
         {
             _hasSnapshot = false;
             System.Array.Clear(_snapshot, 0, _snapshot.Length);
+            System.Array.Clear(_channelSnapshot, 0, _channelSnapshot.Length);
         }
 
         /// <summary>
@@ -73,6 +78,7 @@ namespace UGS.NavGrid2D
             {
                 FullRebuild(grid);
                 System.Array.Copy(_current, _snapshot, _current.Length);
+                System.Array.Copy(_channelCurrent, _channelSnapshot, _channelCurrent.Length);
                 _hasSnapshot = true;
                 return _current.Length;
             }
@@ -123,7 +129,7 @@ namespace UGS.NavGrid2D
                 if (y > _dirtyMaxY[layer]) _dirtyMaxY[layer] = y;
             }
 
-            if (changed == 0)
+            if (changed == 0 && !HasChannelChange())
             {
                 return 0;
             }
@@ -132,7 +138,7 @@ namespace UGS.NavGrid2D
             {
                 FullRebuild(grid);
             }
-            else
+            else if (changed > 0)
             {
                 for (int layer = 0; layer < layerCount; layer++)
                 {
@@ -154,8 +160,70 @@ namespace UGS.NavGrid2D
                 }
             }
 
+            // 通道轴不改变"能不能站"，只改变"能不能顺着穿"：清掉旧路径缓存即可，
+            // 连通分量是按几何算的，这里保守地整体重算一次（通道变动很少，开销可忽略）。
+            int channelChanged = ApplyChannelChanges(grid);
+            if (channelChanged > 0)
+            {
+                grid.BuildRegions(_settings.RegionClearanceNeed);
+                grid.BumpVersion();
+            }
+
             System.Array.Copy(_current, _snapshot, _current.Length);
+            System.Array.Copy(_channelCurrent, _channelSnapshot, _channelCurrent.Length);
+            return changed + channelChanged;
+        }
+
+        /// <summary>通道轴有没有变化（与上一次快照比较）。</summary>
+        private bool HasChannelChange()
+        {
+            for (int i = 0; i < _channelCurrent.Length; i++)
+            {
+                if (_channelCurrent[i] != _channelSnapshot[i])
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>把变化的通道轴写进网格，返回变化的格数。</summary>
+        private int ApplyChannelChanges(NavGrid grid)
+        {
+            int changed = 0;
+            for (int i = 0; i < _channelCurrent.Length; i++)
+            {
+                if (_channelCurrent[i] == _channelSnapshot[i])
+                {
+                    continue;
+                }
+
+                changed++;
+                WriteChannelToGrid(grid, i, _channelCurrent[i]);
+            }
+
             return changed;
+        }
+
+        /// <summary>快照索引（障碍格）→ 网格格；一个障碍格可能覆盖多个寻路格。</summary>
+        private void WriteChannelToGrid(NavGrid grid, int index, byte channel)
+        {
+            int side = _settings.ObstacleSide;
+            int layerCells = side * side;
+            int layer = index / layerCells;
+            int cell = index - layer * layerCells;
+            int ox = cell / side;
+            int oy = cell % side;
+            int perCell = _settings.CellsPerObstacleCell;
+
+            for (int dx = 0; dx < perCell; dx++)
+            {
+                for (int dy = 0; dy < perCell; dy++)
+                {
+                    grid.SetChannel(layer, ox * perCell + dx, oy * perCell + dy, channel);
+                }
+            }
         }
 
         private void FullRebuild(NavGrid grid)
@@ -191,6 +259,15 @@ namespace UGS.NavGrid2D
                             }
                         }
                     }
+                }
+            }
+
+            // grid.Clear() 会把通道轴一起清零，这里按当前快照整份写回。
+            for (int i = 0; i < _channelCurrent.Length; i++)
+            {
+                if (_channelCurrent[i] != NavGrid.ChannelNone)
+                {
+                    WriteChannelToGrid(grid, i, _channelCurrent[i]);
                 }
             }
 

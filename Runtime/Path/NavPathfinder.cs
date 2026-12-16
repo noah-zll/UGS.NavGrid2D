@@ -289,6 +289,13 @@ namespace UGS.NavGrid2D
                         }
                     }
 
+                    // 通道格（门/窗口）只能顺着轴穿：斜穿、横穿都不允许，
+                    // 这样一条路径只会穿过正对着的那一扇门，不会横跨一排并排的门。
+                    if (!grid.AllowsStep(current, next, NeighborDx[i], NeighborDy[i]))
+                    {
+                        continue;
+                    }
+
                     if (_visit[next] == -_token)
                     {
                         continue;

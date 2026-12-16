@@ -132,6 +132,18 @@ namespace UGS.NavGrid2D
                 return grid.IsPassableWithClearance(layerOffset + cx * side + cy, areaMask, clearanceNeed);
             }
 
+            // 通道格只能顺着轴穿：拉直线时也要遵守，否则平滑会把一条穿门的路径
+            // 拉成斜线，斜着跨过并排的门口。
+            bool CellStepAllowed(int fx, int fy, int tx, int ty)
+            {
+                if (tx < 0 || tx >= side || ty < 0 || ty >= side)
+                {
+                    return false;
+                }
+
+                return grid.AllowsStep(layerOffset + fx * side + fy, layerOffset + tx * side + ty, tx - fx, ty - fy);
+            }
+
             float cellSize = grid.Settings.CellSize;
             float halfWorld = grid.Settings.WorldHalf;
 
@@ -190,11 +202,21 @@ namespace UGS.NavGrid2D
 
                 if (tMaxX < tMaxY - 1e-6f)
                 {
+                    if (!CellStepAllowed(x, y, x + stepX, y))
+                    {
+                        return false;
+                    }
+
                     x += stepX;
                     tMaxX += tDeltaX;
                 }
                 else if (tMaxY < tMaxX - 1e-6f)
                 {
+                    if (!CellStepAllowed(x, y, x, y + stepY))
+                    {
+                        return false;
+                    }
+
                     y += stepY;
                     tMaxY += tDeltaY;
                 }
@@ -204,6 +226,12 @@ namespace UGS.NavGrid2D
                     // 否则这一步就是"贴着挡块角挤过去"，实际走不了
                     if (x + stepX < 0 || x + stepX >= side || y + stepY < 0 || y + stepY >= side ||
                         !CellPassable(x + stepX, y) || !CellPassable(x, y + stepY))
+                    {
+                        return false;
+                    }
+
+                    // 斜着跨格：通道格不允许被斜穿
+                    if (!CellStepAllowed(x, y, x + stepX, y + stepY))
                     {
                         return false;
                     }
